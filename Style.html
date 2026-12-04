@@ -1,4 +1,4 @@
-
+ï»¿
 
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
@@ -150,7 +150,7 @@ body {
   font-weight: 600;
 }
 
-/* ============ APP SHELL: SIDEBAR + CONTENT ============ */
+/* ============ APP SHELL: SIDEBAR  CONTENT ============ */
 #mainApp {
   min-height: 100vh;
   background: var(--bg);
@@ -406,15 +406,15 @@ tr:hover td {
 }
 
 /* All Agents table: freeze only Emp Code and Name. */
-#agentsTable th:nth-child(-n+2),
-#agentsTable td:nth-child(-n+2) {
+#agentsTable th:nth-child(-n),
+#agentsTable td:nth-child(-n) {
   position: sticky;
   z-index: 3;
   background: var(--surface-muted);
 }
 
 /* Keep the two frozen columns above the vertically sticky header row. */
-#agentsTable thead th:nth-child(-n+2) {
+#agentsTable thead th:nth-child(-n) {
   z-index: 6;
 }
 
@@ -447,22 +447,22 @@ tr:hover td {
   width: 124px;
 }
 
-#agentsTable th:nth-child(n+5),
-#agentsTable td:nth-child(n+5) {
+#agentsTable th:nth-child(n),
+#agentsTable td:nth-child(n) {
   text-align: center;
   padding: 6px 6px;
 }
 
 /* Agent's own-roster table has no BU/Supervisor columns, so dates start at column 3. */
-#agentsTable.agent-own-roster-table th:nth-child(n+3),
-#agentsTable.agent-own-roster-table td:nth-child(n+3) {
+#agentsTable.agent-own-roster-table th:nth-child(n),
+#agentsTable.agent-own-roster-table td:nth-child(n) {
   min-width: 90px;
   width: auto;
   text-align: center;
   padding: 6px 6px;
 }
 
-#agentsTable tr:hover td:nth-child(-n+2) {
+#agentsTable tr:hover td:nth-child(-n) {
   background: #EEF2F6;
 }
 
@@ -1520,7 +1520,7 @@ small {
   background: #F3F5F8;
 }
 
-#supervisorTable td:nth-child(n+2) {
+#supervisorTable td:nth-child(n) {
   text-align: center;
   min-width: 104px;
   padding: 6px 8px;
@@ -2198,7 +2198,7 @@ input[type="checkbox"]:disabled {
   display: none;
   position: absolute;
   z-index: 1300;
-  top: calc(100% + 4px);
+  top: calc(100%  4px);
   left: 0;
   width: 258px;
   padding: 10px;
@@ -2250,4 +2250,3 @@ input[type="checkbox"]:disabled {
 
 
 </style>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a5f8636dbcddabaa',t:'MTc5NTUyMzA0Mw=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a5f8636dbcddabaa',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script>
