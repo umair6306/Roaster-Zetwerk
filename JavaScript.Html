@@ -1,0 +1,4926 @@
+
+<script>
+let currentUser = null;
+let allAgents = [];
+let allDates = [];
+let todayIso = '';
+let uploadParsedData = null;
+
+
+// ============ SOFT AUTO-REFRESH ============
+
+const AUTO_REFRESH_INTERVAL_MS = 10000;
+
+let activeView = 'agents';
+let autoRefreshTimer = null;
+let syncCheckInFlight = false;
+let lastSyncToken = null;
+let pendingAutoRefresh = false;
+let activeViewLoading = false;
+let activeViewRequestId = 0;
+let mutationInFlight = 0;
+let autoRefreshListenersAdded = false;
+
+const VIEW_FIELD_IDS = {
+  agents: ['searchAgent', 'filterBU', 'filterSupervisor', 'filterDateFrom', 'filterDateTo', 'filterDateShift'],
+  requests: ['reqSearch', 'reqStatus', 'reqBU', 'reqSupervisor', 'reqDateFrom', 'reqDateTo', 'reqShift'],
+  managerApprovals: ['managerSearch', 'managerStatus', 'managerBU', 'managerSupervisor', 'managerDateFrom', 'managerDateTo'],
+  roster: ['rosterSearch', 'rosterBU', 'rosterShiftTomorrow', 'rosterShiftDayAfter', 'showSupervisors'],
+  supervisorRoster: ['supDateFrom', 'supDateTo', 'supFilterName', 'supFilterShift'],
+  uploadApprovals: ['batchSearch', 'batchSupervisor', 'batchStatus'],
+  uploadRoster: ['myBatchStatus', 'myBatchDate', 'uploadPreviewSearch', 'uploadPreviewBU'],
+  audit: ['auditSearch', 'auditSupervisor', 'auditAction', 'auditFrom', 'auditTo']
+};
+
+function normalizeLoadOptions(options) {
+  return options && typeof options === 'object' ? options : {};
+}
+
+// Read/restore both normal controls and native multi-select filter controls.
+function filterValues(el) {
+  if (!el) return [];
+  if (el.multiple) {
+    return Array.from(el.selectedOptions || []).map(option => option.value).filter(Boolean);
+  }
+  return el.value ? [el.value] : [];
+}
+
+function filterHasValue(el) {
+  return filterValues(el).length > 0;
+}
+
+function setFilterValues(el, values) {
+  if (!el) return;
+  if (el.multiple) {
+    const wanted = new Set(Array.isArray(values) ? values.map(String) : (values ? [String(values)] : []));
+    Array.from(el.options).forEach(option => { option.selected = wanted.has(option.value); });
+    refreshMultiFilterControl(el);
+  } else {
+    el.value = Array.isArray(values) ? (values[0] || '') : (values || '');
+  }
+}
+
+// Upgrade only the filter dropdowns to compact Excel-style checkbox menus.
+// The original <select> remains as the value store used by the existing filters.
+let multiFilterOutsideClickBound = false;
+function mountMultiSelectFilters(root) {
+  root = root || document;
+  root.querySelectorAll('select[data-multi-filter="true"]').forEach(select => {
+    if (select.dataset.multiMounted === 'true') return;
+    select.dataset.multiMounted = 'true';
+    const originalWidth = Math.max(96, Math.ceil(select.getBoundingClientRect().width || 120));
+    const originalHeight = Math.ceil(select.getBoundingClientRect().height || 32);
+    select.multiple = true;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'excel-multi-filter';
+    wrapper.style.width = originalWidth + 'px';
+    wrapper._sourceSelect = select;
+
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'excel-multi-filter-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.title = 'Choose one or more values';
+    trigger.style.height = originalHeight + 'px';
+    wrapper._trigger = trigger;
+
+    const menu = document.createElement('div');
+    menu.className = 'excel-multi-filter-menu';
+    menu.setAttribute('role', 'dialog');
+    menu.innerHTML = '<div class="excel-multi-filter-search-wrap"><input type="search" class="excel-multi-filter-search" placeholder="Search values" aria-label="Search filter values"></div>' +
+      '<div class="excel-multi-filter-tools"><button type="button" class="excel-multi-select-all">Select all</button><button type="button" class="excel-multi-clear">Clear</button></div>' +
+      '<div class="excel-multi-filter-options" role="group"></div>' +
+      '<div class="excel-multi-filter-footer"><button type="button" class="excel-multi-cancel">Cancel</button><button type="button" class="excel-multi-apply">Apply</button></div>';
+    wrapper._menu = menu;
+
+    const optionsBox = menu.querySelector('.excel-multi-filter-options');
+    Array.from(select.options).filter(option => option.value !== '').forEach(option => {
+      const row = document.createElement('label');
+      row.className = 'excel-multi-filter-option';
+      row.dataset.search = (option.textContent || option.value).toLowerCase();
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.value = option.value;
+      checkbox.checked = option.selected;
+      const text = document.createElement('span');
+      text.textContent = option.textContent || option.value;
+      row.appendChild(checkbox);
+      row.appendChild(text);
+      optionsBox.appendChild(row);
+    });
+
+    const search = menu.querySelector('.excel-multi-filter-search');
+    search.addEventListener('input', function () {
+      const query = this.value.trim().toLowerCase();
+      optionsBox.querySelectorAll('.excel-multi-filter-option').forEach(row => {
+        row.style.display = row.dataset.search.includes(query) ? 'flex' : 'none';
+      });
+    });
+    menu.querySelector('.excel-multi-select-all').addEventListener('click', function () {
+      optionsBox.querySelectorAll('.excel-multi-filter-option').forEach(row => {
+        if (row.style.display !== 'none') row.querySelector('input').checked = true;
+      });
+    });
+    menu.querySelector('.excel-multi-clear').addEventListener('click', function () {
+      optionsBox.querySelectorAll('input[type="checkbox"]').forEach(box => { box.checked = false; });
+    });
+    menu.querySelector('.excel-multi-cancel').addEventListener('click', () => closeMultiFilter(wrapper, true));
+    menu.querySelector('.excel-multi-apply').addEventListener('click', function () {
+      const chosen = new Set(Array.from(optionsBox.querySelectorAll('input:checked')).map(box => box.value));
+      Array.from(select.options).forEach(option => { option.selected = option.value !== '' && chosen.has(option.value); });
+      refreshMultiFilterControl(select);
+      closeMultiFilter(wrapper, false);
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    trigger.addEventListener('click', function (event) {
+      event.stopPropagation();
+      const isOpen = wrapper.classList.contains('open');
+      document.querySelectorAll('.excel-multi-filter.open').forEach(item => closeMultiFilter(item, true));
+      if (!isOpen) openMultiFilter(wrapper);
+    });
+
+    // Put the menu next to the original field, without changing its filter row.
+    select.parentNode.insertBefore(wrapper, select);
+    wrapper.appendChild(trigger);
+    wrapper.appendChild(menu);
+    wrapper.appendChild(select);
+    select.style.display = 'none';
+    select.tabIndex = -1;
+    refreshMultiFilterControl(select);
+  });
+
+  if (!multiFilterOutsideClickBound) {
+    multiFilterOutsideClickBound = true;
+    document.addEventListener('click', function (event) {
+      if (!event.target.closest('.excel-multi-filter')) {
+        document.querySelectorAll('.excel-multi-filter.open').forEach(item => closeMultiFilter(item, true));
+      }
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') document.querySelectorAll('.excel-multi-filter.open').forEach(item => closeMultiFilter(item, true));
+    });
+  }
+}
+
+function refreshMultiFilterControl(select) {
+  const wrapper = select && select.parentNode;
+  if (!wrapper || !wrapper.classList || !wrapper.classList.contains('excel-multi-filter')) return;
+  const trigger = wrapper._trigger;
+  const selected = filterValues(select);
+  const placeholder = Array.from(select.options).find(option => option.value === '');
+  const label = selected.length === 0
+    ? ((placeholder && placeholder.textContent.trim()) || 'All values')
+    : selected.length === 1
+      ? (Array.from(select.options).find(option => option.value === selected[0]) || {}).textContent || '1 selected'
+      : selected.length + ' selected';
+  trigger.innerHTML = '<span class="excel-multi-filter-label"></span><span class="excel-multi-filter-chevron" aria-hidden="true">▾</span>';
+  trigger.querySelector('.excel-multi-filter-label').textContent = label;
+  trigger.classList.toggle('has-value', selected.length > 0);
+}
+
+function openMultiFilter(wrapper) {
+  const select = wrapper._sourceSelect;
+  const selected = new Set(filterValues(select));
+  wrapper._menu.querySelectorAll('input[type="checkbox"]').forEach(box => { box.checked = selected.has(box.value); });
+  const search = wrapper._menu.querySelector('.excel-multi-filter-search');
+  search.value = '';
+  wrapper._menu.querySelectorAll('.excel-multi-filter-option').forEach(row => { row.style.display = 'flex'; });
+  wrapper.classList.toggle('align-right', wrapper.getBoundingClientRect().right + 280 > window.innerWidth);
+  wrapper.classList.add('open');
+  wrapper._trigger.setAttribute('aria-expanded', 'true');
+}
+
+function closeMultiFilter(wrapper, revert) {
+  if (!wrapper) return;
+  if (revert && wrapper._sourceSelect) {
+    const selected = new Set(filterValues(wrapper._sourceSelect));
+    wrapper._menu.querySelectorAll('input[type="checkbox"]').forEach(box => { box.checked = selected.has(box.value); });
+  }
+  wrapper.classList.remove('open');
+  if (wrapper._trigger) wrapper._trigger.setAttribute('aria-expanded', 'false');
+}
+
+// Each view is tied to the nav button that opens it. The active tab is therefore
+// always found by matching the button, never by a hardcoded position, so adding
+// or reordering tabs can never highlight the wrong one.
+const VIEW_NAV_ACTION = {
+  agents: 'loadAgents',
+  requests: 'loadRequests',
+  managerApprovals: 'loadManagerApprovals',
+  roster: 'loadNextDayRoster',
+  supervisorRoster: 'loadSupervisorRoster',
+  uploadRoster: 'loadUploadRoster',
+  uploadApprovals: 'loadUploadApprovals',
+  audit: 'loadAudit'
+};
+
+function setActiveView(view) {
+  const action = VIEW_NAV_ACTION[view] || '';
+  const buttons = Array.from(document.querySelectorAll('#navMenu button'));
+  let index = -1;
+
+  if (action) {
+    index = buttons.findIndex(function (button) {
+      return (button.getAttribute('onclick') || '').includes(action + '(');
+    });
+  }
+
+  buttons.forEach(function (button, i) {
+    button.classList.toggle('active', i === index);
+  });
+}
+
+function beginViewLoad(view, navIndex, loaderText, options) {
+  const opts = normalizeLoadOptions(options);
+
+  if (activeView === 'uploadRoster' && view !== 'uploadRoster') {
+    uploadParsedData = null;
+  }
+  if (view === 'uploadRoster' && !opts.silent) {
+    uploadParsedData = null;
+  }
+
+  activeView = view;
+  setActiveView(view);
+
+  const context = {
+    view: view,
+    requestId: ++activeViewRequestId,
+    state: opts.preserveState ? captureViewState(view) : null,
+    silent: !!opts.silent
+  };
+
+  activeViewLoading = true;
+  pendingAutoRefresh = false;
+
+  if (opts.silent) {
+    setSyncStatus('syncing', 'Updating...');
+  } else {
+    document.getElementById('content').innerHTML =
+      '<div class="card"><div class="loader">' + loaderText + '</div></div>';
+  }
+
+  return context;
+}
+
+function isCurrentViewLoad(context) {
+  return context &&
+    context.view === activeView &&
+    context.requestId === activeViewRequestId;
+}
+
+function finishViewLoad(context) {
+  if (!isCurrentViewLoad(context)) return false;
+  activeViewLoading = false;
+  setSyncStatus('ready', 'Auto-refresh on | just updated');
+
+  // A manual load has just returned fresh data, so a change that was noticed
+  // while it was loading does not need a second fetch of the same view. The
+  // sync token is deliberately left untouched, so the next poll still sees that
+  // change and applies it.
+  if (pendingAutoRefresh) {
+    if (context.silent) {
+      schedulePendingRefresh();
+    } else {
+      pendingAutoRefresh = false;
+    }
+  }
+  return true;
+}
+
+function failViewLoad(context, err) {
+  if (!isCurrentViewLoad(context)) return;
+  activeViewLoading = false;
+  setSyncStatus('error', 'Auto-refresh retrying');
+  toast((err && err.message) || 'Unable to load data', 'error');
+  schedulePendingRefresh();
+}
+
+function captureViewState(view) {
+  const fields = {};
+  (VIEW_FIELD_IDS[view] || []).forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    fields[id] = el.type === 'checkbox' ? el.checked : (el.multiple ? filterValues(el) : el.value);
+  });
+
+  const selectedRequestIds = Array.from(
+    document.querySelectorAll('.reqCheckbox:checked')
+  ).map(el => el.dataset.id);
+
+  const selectedAuditTimestamps = Array.from(
+    document.querySelectorAll('.auditCheckbox:checked')
+  ).map(el => el.dataset.ts);
+
+  const scrolls = Array.from(
+    document.querySelectorAll('#content .table-wrap')
+  ).map(el => ({ top: el.scrollTop, left: el.scrollLeft }));
+
+  return {
+    view: view,
+    fields: fields,
+    selectedRequestIds: selectedRequestIds,
+    selectedAuditTimestamps: selectedAuditTimestamps,
+    scrolls: scrolls,
+    pageX: window.scrollX || 0,
+    pageY: window.scrollY || 0
+  };
+}
+
+function restoreViewFields(state) {
+  mountMultiSelectFilters(document.getElementById('content'));
+  if (!state || !state.fields) return;
+
+  Object.keys(state.fields).forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (el.type === 'checkbox') el.checked = !!state.fields[id];
+    else setFilterValues(el, state.fields[id]);
+  });
+}
+
+function restoreViewAfterRender(state) {
+  if (!state) return;
+
+  const requestIds = new Set(state.selectedRequestIds || []);
+  document.querySelectorAll('.reqCheckbox').forEach(el => {
+    el.checked = requestIds.has(el.dataset.id);
+  });
+
+  const auditTimestamps = new Set(state.selectedAuditTimestamps || []);
+  document.querySelectorAll('.auditCheckbox').forEach(el => {
+    el.checked = auditTimestamps.has(el.dataset.ts);
+  });
+
+  if (state.view === 'requests') updateSelectedCount();
+  if (state.view === 'audit') updateAuditSelectedCount();
+
+  requestAnimationFrame(() => {
+    const wraps = Array.from(document.querySelectorAll('#content .table-wrap'));
+    (state.scrolls || []).forEach((pos, index) => {
+      if (!wraps[index]) return;
+      wraps[index].scrollTop = pos.top;
+      wraps[index].scrollLeft = pos.left;
+    });
+    window.scrollTo(state.pageX || 0, state.pageY || 0);
+  });
+}
+
+function setSyncStatus(state, message) {
+  const status = document.getElementById('autoRefreshStatus');
+  const text = document.getElementById('autoRefreshText');
+  if (!status || !text) return;
+
+  status.className = 'auto-refresh-status ' + (state || 'ready');
+  text.textContent = message || 'Auto-refresh on';
+}
+
+function rememberSyncState(value) {
+  const state = value && value.syncState ? value.syncState : value;
+  if (state && state.token) lastSyncToken = state.token;
+}
+
+function startAutoRefresh() {
+  stopAutoRefresh();
+  setSyncStatus('syncing', 'Starting auto-refresh...');
+
+  if (!autoRefreshListenersAdded) {
+    autoRefreshListenersAdded = true;
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        setSyncStatus('paused', 'Paused in background');
+      } else {
+        checkForAppUpdates(true);
+        schedulePendingRefresh();
+      }
+    });
+
+    document.addEventListener('focusout', () => {
+      setTimeout(() => {
+        checkForAppUpdates(true);
+        schedulePendingRefresh();
+      }, 150);
+    });
+
+    window.addEventListener('focus', () => checkForAppUpdates(true));
+    window.addEventListener('beforeunload', stopAutoRefresh);
+  }
+
+  // No separate sync call here. The first roster load already returns the sync
+  // token, so startup costs one round trip instead of two.
+  setSyncStatus('ready', 'Auto-refresh on');
+  autoRefreshTimer = setInterval(checkForAppUpdates, AUTO_REFRESH_INTERVAL_MS);
+}
+
+function stopAutoRefresh() {
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  autoRefreshTimer = null;
+}
+
+function checkForAppUpdates(forceCheck) {
+  if (syncCheckInFlight) return;
+  if (document.hidden && !forceCheck) return;
+
+  // Never spend a round trip while the user is typing or has a dialog open.
+  // The next scheduled poll picks the change up, and closing a dialog or
+  // leaving a field forces a check straight away.
+  if (!forceCheck && (hasOpenModal() || isTypingInField())) return;
+
+  syncCheckInFlight = true;
+  google.script.run
+    .withSuccessHandler(state => {
+      syncCheckInFlight = false;
+
+      if (lastSyncToken === null) {
+        rememberSyncState(state);
+        setSyncStatus('ready', 'Auto-refresh on');
+        return;
+      }
+
+      if (state && state.token && state.token !== lastSyncToken) {
+        rememberSyncState(state);
+        pendingAutoRefresh = true;
+        refreshActiveView();
+      } else if (!pendingAutoRefresh && !activeViewLoading && mutationInFlight === 0) {
+        setSyncStatus('ready', 'Auto-refresh on');
+      }
+    })
+    .withFailureHandler(() => {
+      syncCheckInFlight = false;
+      setSyncStatus('error', 'Auto-refresh retrying');
+    })
+    .getAppSyncState();
+}
+
+function isTypingInField() {
+  const el = document.activeElement;
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  if (el.tagName === 'TEXTAREA') return true;
+  if (el.tagName !== 'INPUT') return false;
+
+  const type = (el.type || 'text').toLowerCase();
+  return ['text', 'search', 'number', 'email', 'tel', 'url'].includes(type);
+}
+
+function hasOpenModal() {
+  const wrap = document.getElementById('modalWrap');
+  const popup = document.getElementById('popupWrap');
+  return !!((wrap && wrap.children.length) || (popup && popup.children.length));
+}
+
+// Day name helper for date columns (Requirement 4)
+function getDayName(isoStr, full) {
+  if (!isoStr) return '';
+  const parts = isoStr.split('-');
+  if (parts.length < 3) return '';
+  const dt = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+  const daysShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const daysFull = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  return full ? daysFull[dt.getDay()] : daysShort[dt.getDay()];
+}
+
+// ============ POPUP MODALS (CONFIRMATION & SUCCESS - REQ 2) ============
+function showConfirmationPopup(config) {
+  const detailsHtml = (config.details && config.details.length)
+    ? `<div class="popup-summary-box">
+        <table class="popup-summary-table">
+          <tbody>
+            ${config.details.map(d => `
+              <tr>
+                <td class="popup-summary-label">${d.label}:</td>
+                <td class="popup-summary-value ${d.highlight ? 'popup-highlight' : ''}">${d.value}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+       </div>`
+    : '';
+
+  const isDelete = config.icon === 'delete' || (config.confirmClass || '').includes('danger');
+  const iconClass = isDelete ? 'delete-icon' : 'confirm-icon';
+  const iconSymbol = isDelete ? '&#128465;' : '?';
+
+  document.getElementById('popupWrap').innerHTML = `
+    <div class="popup-overlay" id="confirmPopupOverlay">
+      <div class="popup-box">
+        <div class="popup-header">
+          <div class="popup-icon ${iconClass}">${iconSymbol}</div>
+          <div>
+            <h3>${config.title || 'Confirm Submission'}</h3>
+            <p class="popup-subtitle">${config.message || 'Are you sure you want to proceed?'}</p>
+          </div>
+        </div>
+        <div class="popup-body">
+          ${detailsHtml}
+        </div>
+        <div class="popup-actions">
+          <button class="btn btn-secondary" id="popupCancelBtn">Cancel</button>
+          <button class="btn ${config.confirmClass || 'btn-primary'}" id="popupConfirmBtn">${config.confirmText || 'Confirm & Submit'}</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('popupCancelBtn').onclick = function() {
+    closePopup();
+    if (config.onCancel) config.onCancel();
+  };
+  document.getElementById('popupConfirmBtn').onclick = function() {
+    closePopup();
+    if (config.onConfirm) config.onConfirm();
+  };
+}
+
+function showSuccessPopup(config) {
+  const detailsHtml = (config.details && config.details.length)
+    ? `<div class="popup-summary-box popup-success-details">
+        <table class="popup-summary-table">
+          <tbody>
+            ${config.details.map(d => `
+              <tr>
+                <td class="popup-summary-label">${d.label}:</td>
+                <td class="popup-summary-value">${d.value}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+       </div>`
+    : '';
+
+  document.getElementById('popupWrap').innerHTML = `
+    <div class="popup-overlay" id="successPopupOverlay">
+      <div class="popup-box popup-box-success">
+        <div class="popup-header">
+          <div class="popup-icon success-icon">&#10003;</div>
+          <div>
+            <h3 style="color:var(--success);">${config.title || 'Submission Successful!'}</h3>
+            <p class="popup-subtitle">${config.message || 'Your submission has been completed successfully.'}</p>
+          </div>
+        </div>
+        <div class="popup-body">
+          ${detailsHtml}
+        </div>
+        <div class="popup-actions" style="justify-content:center;">
+          <button class="btn btn-success" id="popupSuccessOkBtn" style="min-width:120px;">OK</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('popupSuccessOkBtn').onclick = function() {
+    closePopup();
+    if (config.onClose) config.onClose();
+  };
+}
+
+function closePopup() {
+  const p = document.getElementById('popupWrap');
+  if (p) p.innerHTML = '';
+}
+
+function hasUploadDraft() {
+  if (activeView !== 'uploadRoster') return false;
+  const fileInput = document.getElementById('rosterFile');
+  return !!uploadParsedData || !!(fileInput && fileInput.files && fileInput.files.length);
+}
+
+function canAutoRefreshNow() {
+  return !document.hidden &&
+    !activeViewLoading &&
+    mutationInFlight === 0 &&
+    !hasOpenModal() &&
+    !isTypingInField();
+}
+
+function refreshActiveView(options) {
+  const opts = normalizeLoadOptions(options);
+
+  if (!opts.force && !canAutoRefreshNow()) {
+    pendingAutoRefresh = true;
+    setSyncStatus('paused', 'Update waiting...');
+    return;
+  }
+
+  pendingAutoRefresh = false;
+
+  // Do not destroy a selected spreadsheet or parsed upload preview. Only the recent
+  // batch list is refreshed while a supervisor has an upload draft open.
+  if (activeView === 'uploadRoster' && hasUploadDraft()) {
+    refreshMyBatchesSilently();
+    return;
+  }
+
+  const loadOptions = { silent: true, preserveState: true };
+  switch (activeView) {
+    case 'agents':
+      loadAgents(loadOptions);
+      break;
+    case 'requests':
+      loadRequests(loadOptions);
+      break;
+    case 'managerApprovals':
+      loadManagerApprovals(loadOptions);
+      break;
+    case 'roster':
+      loadNextDayRoster(loadOptions);
+      break;
+    case 'supervisorRoster':
+      loadSupervisorRoster(loadOptions);
+      break;
+    case 'uploadRoster':
+      loadUploadRoster(loadOptions);
+      break;
+    case 'uploadApprovals':
+      loadUploadApprovals(loadOptions);
+      break;
+    case 'audit':
+      loadAudit(loadOptions);
+      break;
+    default:
+      loadAgents(loadOptions);
+  }
+}
+
+function schedulePendingRefresh() {
+  if (!pendingAutoRefresh) return;
+  setTimeout(() => {
+    if (pendingAutoRefresh) refreshActiveView();
+  }, 100);
+}
+
+function beginMutation() {
+  mutationInFlight++;
+  setSyncStatus('syncing', 'Saving change...');
+}
+
+function completeMutation(response, refresh) {
+  mutationInFlight = Math.max(0, mutationInFlight - 1);
+  rememberSyncState(response);
+
+  if (refresh !== false) {
+    pendingAutoRefresh = true;
+    refreshActiveView({ force: true });
+  } else {
+    setSyncStatus('ready', 'Auto-refresh on');
+  }
+}
+
+function failMutation(err, refresh) {
+  mutationInFlight = Math.max(0, mutationInFlight - 1);
+  toast((err && err.message) || 'Action failed', 'error');
+
+  if (refresh) {
+    pendingAutoRefresh = true;
+    refreshActiveView({ force: true });
+  } else {
+    setSyncStatus('error', 'Auto-refresh retrying');
+  }
+}
+
+function rejectMutation(message) {
+  mutationInFlight = Math.max(0, mutationInFlight - 1);
+  toast(message || 'Action failed', 'error');
+  setSyncStatus('ready', 'Auto-refresh on');
+}
+
+function refreshMyBatchesSilently() {
+  const list = document.getElementById('myBatchesList');
+  if (!list) return;
+
+  setSyncStatus('syncing', 'Updating...');
+  google.script.run
+    .withSuccessHandler(res => {
+      if (activeView === 'uploadRoster' && document.getElementById('myBatchesList')) {
+        renderMyBatches(res.batches);
+      }
+      setSyncStatus('ready', 'Auto-refresh on | just updated');
+    })
+    .withFailureHandler(() => {
+      setSyncStatus('error', 'Auto-refresh retrying');
+    })
+    .getUploadBatches();
+}
+
+const SHIFT_OPTIONS = [
+  '10:00-19:00', '12:00-21:00', '14:00-23:00', '16:00-01:00',
+  '17:00 - 02:00', '18:00-03:00', '20:00 - 05:00', '22:00 - 07:00',
+  '23:00 - 08:00', 'WO', 'Leave', 'Travel', 'Holiday'
+];
+
+window.onload = function() {
+  google.script.run
+    .withSuccessHandler(res => {
+      if (res.success) {
+        currentUser = res.user;
+        showApp();
+      } else {
+        document.querySelector('.spinner').style.display = 'none';
+        document.getElementById('loginMsg').className = 'error';
+        document.getElementById('loginMsg').innerText = res.message;
+      }
+    })
+    .withFailureHandler(err => {
+      document.querySelector('.spinner').style.display = 'none';
+      document.getElementById('loginMsg').className = 'error';
+      document.getElementById('loginMsg').innerText = 'Error: ' + err.message;
+    })
+    .getCurrentUser();
+};
+
+function currentUserHasRole(role) {
+  if (!currentUser) return false;
+  const roles = currentUser.roles && currentUser.roles.length
+    ? currentUser.roles
+    : [currentUser.role];
+  return roles.includes(role);
+}
+
+function getNavIndexForAction(actionName) {
+  const buttons = Array.from(document.querySelectorAll('#navMenu button'));
+  const index = buttons.findIndex(button =>
+    (button.getAttribute('onclick') || '').includes(actionName + '(')
+  );
+  return index < 0 ? 0 : index;
+}
+
+function showApp() {
+  document.getElementById('loginScreen').style.display = 'none';
+  document.getElementById('mainApp').style.display = 'block';
+  const roleLabel = currentUser.roles && currentUser.roles.length
+    ? currentUser.roles.join(' / ')
+    : currentUser.role;
+  document.getElementById('userInfo').innerText = currentUser.name + ' | ' + roleLabel;
+
+  const menu = document.getElementById('navMenu');
+  if (currentUser.role === 'Admin') {
+    menu.innerHTML = `
+      <button onclick="loadAgents()">All Agents</button>
+      <button onclick="loadRequests()">Requests</button>
+      <button onclick="loadNextDayRoster()">Next Day Roaster</button>
+      <button onclick="loadSupervisorRoster()">Supervisor</button>
+      <button onclick="loadUploadApprovals()">Upload Roaster</button>
+      <button onclick="loadAudit()">Audit Log</button>
+    `;
+  } else if (currentUser.role === 'Supervisor') {
+    menu.innerHTML = `
+      <button onclick="loadAgents()">My Agents</button>
+      <button onclick="loadNextDayRoster()">Next Day Roaster</button>
+      <button onclick="loadSupervisorRoster()">Supervisor</button>
+      <button onclick="loadUploadRoster()">Upload Roaster</button>
+      <button onclick="loadRequests()">My Requests</button>
+      ${currentUserHasRole('Manager')
+        ? '<button onclick="loadManagerApprovals()">Manager Approvals</button>'
+        : ''}
+    `;
+  } else if (currentUser.role === 'Manager') {
+    // Managers can raise shift-change requests and submit roster uploads;
+    // their own shift requests route directly to Admin for approval.
+    menu.innerHTML = `
+      <button onclick="loadAgents()">All Agents</button>
+      <button onclick="loadNextDayRoster()">Next Day Roaster</button>
+      <button onclick="loadSupervisorRoster()">Supervisor</button>
+      <button onclick="loadUploadRoster()">Upload Roaster</button>
+      <button onclick="loadRequests()">My Requests</button>
+      <button onclick="loadManagerApprovals()">Manager Approvals</button>
+    `;
+  } else if (currentUser.role === 'Agent') {
+    // Agents receive only two read-only pages. The server also enforces own-row access.
+    menu.innerHTML = `
+      <button onclick="loadAgents()">My Roster</button>
+      <button onclick="loadNextDayRoster()">My Next Day Roster</button>
+    `;
+  } else if (currentUser.role === 'Viewer') {
+    // Hard-coded client viewers see the complete two roster pages, but no action pages.
+    menu.innerHTML = `
+      <button onclick="loadAgents()">All Agents</button>
+      <button onclick="loadNextDayRoster()">Next Day Roaster</button>
+    `;
+  } else {
+    menu.innerHTML = '<span style="padding:10px;color:#fecaca;">Role not configured</span>';
+  }
+
+  startAutoRefresh();
+  loadAgents();
+}
+
+function setActive(idx) {
+  // Kept for backwards compatibility. Prefer setActiveView(view).
+  document.querySelectorAll('#navMenu button').forEach((b, i) => b.classList.toggle('active', i === idx));
+}
+
+function toast(msg, type = 'success') {
+  const t = document.createElement('div');
+  t.className = 'toast ' + type;
+  t.innerText = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.classList.add('show'), 10);
+  setTimeout(() => {
+    t.classList.remove('show');
+    setTimeout(() => t.remove(), 300);
+  }, 3000);
+}
+
+// ============ AGENTS VIEW ============
+// The server sends shift values as small numbers in a shared dictionary to keep
+// the response small. This turns them back into the { date: shift } objects that
+// the rest of the page uses. Both shapes are accepted.
+function expandAgentShifts_(res) {
+  const dates = res.dates || [];
+  const dictionary = res.shiftDictionary || [];
+  const agents = res.agents || [];
+
+  return agents.map(function (agent) {
+    if (agent.shifts) return agent;
+
+    const shifts = {};
+    const codes = agent.shiftCodes || [];
+    for (let i = 0; i < dates.length; i++) {
+      const code = codes[i];
+      const value = (typeof code === 'number' && dictionary.length) ? (dictionary[code] || '') : (code || '');
+      shifts[dates[i].iso] = value;
+    }
+
+    agent.shifts = shifts;
+    delete agent.shiftCodes;
+    return agent;
+  });
+}
+
+function loadAgents(options) {
+  const context = beginViewLoad('agents', 0, 'Loading agents...', options);
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!isCurrentViewLoad(context)) return;
+      // The landing page carries the sync token, which saves a separate round
+      // trip during startup.
+      rememberSyncState(res);
+      allDates = res.dates;
+      allAgents = expandAgentShifts_(res);
+      todayIso = res.todayIso;
+      renderAgents(context.state);
+      finishViewLoad(context);
+    })
+    .withFailureHandler(err => failViewLoad(context, err))
+    .getAgents();
+}
+
+function getVisibleAgentDates() {
+  const fromEl = document.getElementById('filterDateFrom');
+  const toEl = document.getElementById('filterDateTo');
+  const fromIso = fromEl ? fromEl.value : '';
+  const toIso = toEl ? toEl.value : '';
+
+  return allDates.filter(d => {
+    if (fromIso && d.iso < fromIso) return false;
+    if (toIso && d.iso > toIso) return false;
+    return true;
+  });
+}
+
+function renderAgents(savedState) {
+  const bus = [...new Set(allAgents.map(a => a.bu))].filter(Boolean).sort();
+  const supervisors = [...new Set(allAgents.map(a => a.supervisor))].filter(Boolean).sort();
+  const isSupervisor = currentUser.role === 'Supervisor';
+  const isManager = currentUser.role === 'Manager';
+  const isAgent = currentUser.role === 'Agent';
+  const isViewer = currentUser.role === 'Viewer';
+
+  let noDataMsg = '';
+  if (allAgents.length === 0) {
+    if (isSupervisor) {
+      noDataMsg = `<div style="background:#fff3cd;padding:20px;border-radius:8px;color:#856404;margin-bottom:15px;"> <b>No agents found under your BU(s):</b> ${currentUser.buGroups.join(', ')}</div>`;
+    } else if (isAgent) {
+      noDataMsg = '<div style="background:#fff3cd;padding:20px;border-radius:8px;color:#856404;margin-bottom:15px;"> Your Agent login is registered, but your roster row could not be loaded. Ask an Admin to check that your signed-in email exactly matches <b>@ALL column C</b>.</div>';
+    } else {
+      noDataMsg = '<div style="padding:20px;text-align:center;color:#999;">No agents in the roster.</div>';
+    }
+  }
+
+  const canRaiseRequests = currentUser.role === 'Admin' || currentUserHasRole('Supervisor') || currentUserHasRole('Manager');
+  const restrictedRequester = currentUserHasRole('Supervisor') || currentUserHasRole('Manager');
+  const restrictionNote = restrictedRequester
+    ? '<p style="font-size:12px;color:#dc3545;margin-bottom:10px;">You can only raise requests for <b>tomorrow onwards</b>. Past dates and today are locked.</p>'
+    : '';
+
+  const pageTitle = isAgent
+    ? 'My Roster'
+    : (isViewer || isManager)
+      ? 'All Agents'
+      : isSupervisor
+        ? 'My Agents'
+        : 'Agents Roaster';
+  const pageCount = isAgent
+    ? '<span style="color:#999;font-size:14px;">(view only)</span>'
+    : (isViewer || isManager)
+      ? `<span style="color:#999;font-size:14px;">(${allAgents.length} agents${isManager ? ' | requests enabled' : ' | view only'})</span>`
+      : `<span style="color:#999;font-size:14px;">(${allAgents.length} agents)</span>`;
+  const helpText = isAgent
+    ? '<p style="font-size:12px;color:#666;margin-bottom:6px;">View only - only your own roster record is available.</p>'
+    : currentUserHasRole('Manager')
+      ? '<p style="font-size:12px;color:#666;margin-bottom:6px;">You can raise shift-change requests for tomorrow onwards. Requests go directly to Admin for approval.</p>'
+      : isViewer
+        ? '<p style="font-size:12px;color:#666;margin-bottom:6px;">View only.</p>'
+      : '<p style="font-size:12px;color:#666;margin-bottom:6px;">Click any shift cell to change one cell, or use <b>New Shift Change Request</b> to change many agents and many dates in one single request.</p>';
+
+  const html = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;gap:12px;flex-wrap:wrap;">
+        <h2 style="margin:0;">${pageTitle} ${pageCount}</h2>
+        ${canRaiseRequests && allAgents.length > 0
+          ? '<button class="btn btn-primary" onclick="openBulkRequestModal()">New Shift Change Request</button>'
+          : ''}
+      </div>
+      ${allAgents.length > 0 ? helpText : ''}
+      ${restrictionNote}
+      ${noDataMsg}
+      ${allAgents.length > 0 ? `
+        ${isAgent ? '' : `
+          <!-- EXCEL-LIKE FILTERS FOR AGENTS (REQ 1) -->
+          <div class="excel-filter-card">
+            <div class="excel-filter-header">
+              <span id="agentsFilterStats" class="excel-filter-stats"></span>
+            </div>
+            <div class="excel-filter-row">
+              <div class="excel-filter-group">
+                <span class="excel-filter-label">Agent:</span>
+                <input type="text" id="searchAgent" class="excel-filter-control" placeholder="Search name / code" oninput="filterAgents()" style="width:160px;"/>
+              </div>
+              <div class="excel-filter-group">
+                <span class="excel-filter-label">BU:</span>
+                <select id="filterBU" class="excel-filter-control" onchange="filterAgents()" data-multi-filter="true">
+                  <option value="">All BUs (${bus.length})</option>
+                  ${bus.map(b => `<option value="${b}">${b}</option>`).join('')}
+                </select>
+              </div>
+              <div class="excel-filter-group">
+                <span class="excel-filter-label">Supervisor:</span>
+                <select id="filterSupervisor" class="excel-filter-control" onchange="filterAgents()" data-multi-filter="true">
+                  <option value="">All Supervisors (${supervisors.length})</option>
+                  ${supervisors.map(s => `<option value="${s}">${s}</option>`).join('')}
+                </select>
+              </div>
+              <div class="excel-filter-group">
+                <span class="excel-filter-label">Date From:</span>
+                <select id="filterDateFrom" class="excel-filter-control" onchange="filterAgents()">
+                  <option value="">All Dates</option>
+                  ${allDates.map(d => `<option value="${d.iso}">${d.display} (${d.day || getDayName(d.iso)})</option>`).join('')}
+                </select>
+              </div>
+              <div class="excel-filter-group">
+                <span class="excel-filter-label">To:</span>
+                <select id="filterDateTo" class="excel-filter-control" onchange="filterAgents()">
+                  <option value="">All Dates</option>
+                  ${allDates.map(d => `<option value="${d.iso}">${d.display} (${d.day || getDayName(d.iso)})</option>`).join('')}
+                </select>
+              </div>
+              <div class="excel-date-pills">
+                <button type="button" class="excel-date-pill is-active" id="pillAllDates" onclick="setAgentDatePill('all')">All</button>
+                <button type="button" class="excel-date-pill" id="pillTodayOnwards" onclick="setAgentDatePill('today')">Tomorrow Onwards</button>
+                <button type="button" class="excel-date-pill" id="pillNext7" onclick="setAgentDatePill('next7')">Next 7 Days</button>
+              </div>
+              <div class="excel-filter-group">
+                <span class="excel-filter-label">Shift:</span>
+                <select id="filterDateShift" class="excel-filter-control" onchange="filterAgents()" data-multi-filter="true">
+                  <option value="">Any Shift</option>
+                  ${SHIFT_OPTIONS.map(s => `<option value="${s}">${s}</option>`).join('')}
+                </select>
+              </div>
+              <button type="button" class="btn-excel-clear" onclick="clearAgentsFilters()">&#x2715; Clear</button>
+            </div>
+          </div>
+        `}
+        <div class="table-wrap">
+          <table id="agentsTable" class="${isAgent ? 'agent-own-roster-table' : ''}">
+            <thead id="agentsHead"><tr>
+              <th>Emp Code</th><th>Name</th>
+              ${isAgent ? '' : '<th>BU</th><th>Supervisor</th>'}
+              ${allDates.map(d => {
+                const isPastOrToday = restrictedRequester && d.iso <= todayIso;
+                const dayShort = d.day || getDayName(d.iso);
+                const dayFull = d.dayFull || getDayName(d.iso, true);
+                return `
+                  <th style="${isPastOrToday ? 'background:#95a5a6;color:#ffffff;' : ''}" title="${dayFull}">
+                    <div class="th-day">${dayShort}</div>
+                    <div class="th-date">${d.display}${isPastOrToday ? ' ' : ''}</div>
+                  </th>
+                `;
+              }).join('')}
+            </tr></thead>
+            <tbody id="agentsBody"></tbody>
+          </table>
+        </div>
+      ` : ''}
+    </div>
+  `;
+  document.getElementById('content').innerHTML = html;
+  restoreViewFields(savedState);
+  if (allAgents.length > 0) filterAgents();
+  restoreViewAfterRender(savedState);
+}
+
+function filterAgents() {
+  const searchEl = document.getElementById('searchAgent');
+  const buEl = document.getElementById('filterBU');
+  const supEl = document.getElementById('filterSupervisor');
+  const shiftEl = document.getElementById('filterDateShift');
+  const fromEl = document.getElementById('filterDateFrom');
+  const toEl = document.getElementById('filterDateTo');
+
+  const q = searchEl ? searchEl.value.toLowerCase().trim() : '';
+  const busFilter = filterValues(buEl);
+  const supervisorsFilter = filterValues(supEl);
+  const shiftFilters = filterValues(shiftEl);
+
+  [searchEl, buEl, supEl, shiftEl, fromEl, toEl].forEach(el => {
+    if (el) el.classList.toggle('has-value', filterHasValue(el));
+  });
+
+  const visibleDates = getVisibleAgentDates();
+  const isSupervisor = currentUser.role === 'Supervisor';
+  const restrictedRequester = currentUserHasRole('Supervisor') || currentUserHasRole('Manager');
+  const isManager = currentUser.role === 'Manager';
+  const isAgent = currentUser.role === 'Agent';
+  const isViewer = currentUser.role === 'Viewer';
+
+  const filtered = allAgents.filter(a => {
+    if (q && !((a.name || '').toLowerCase().includes(q) || (a.empCode || '').toString().toLowerCase().includes(q))) {
+      return false;
+    }
+    if (busFilter.length && !busFilter.includes(a.bu)) return false;
+    if (supervisorsFilter.length && !supervisorsFilter.includes(a.supervisor)) return false;
+    if (shiftFilters.length) {
+      const hasShift = visibleDates.some(d => shiftFilters.some(value => (a.shifts[d.iso] || '').toLowerCase() === value.toLowerCase()));
+      if (!hasShift) return false;
+    }
+    return true;
+  });
+
+  const headEl = document.getElementById('agentsHead');
+  if (headEl) {
+    headEl.innerHTML = `<tr>
+      <th>Emp Code</th><th>Name</th>
+      ${isAgent ? '' : '<th>BU</th><th>Supervisor</th>'}
+      ${visibleDates.map(d => {
+        const isPastOrToday = restrictedRequester && d.iso <= todayIso;
+        const dayShort = d.day || getDayName(d.iso);
+        const dayFull = d.dayFull || getDayName(d.iso, true);
+        return `
+          <th style="${isPastOrToday ? 'background:#95a5a6;color:#ffffff;' : ''}" title="${dayFull}">
+            <div class="th-day">${dayShort}</div>
+            <div class="th-date">${d.display}${isPastOrToday ? ' ' : ''}</div>
+          </th>
+        `;
+      }).join('')}
+    </tr>`;
+  }
+
+  const statsEl = document.getElementById('agentsFilterStats');
+  if (statsEl) {
+    statsEl.innerText = `Showing ${filtered.length} of ${allAgents.length} agents | ${visibleDates.length} of ${allDates.length} dates`;
+  }
+
+  document.getElementById('agentsBody').innerHTML = filtered.map(a => `
+    <tr>
+      <td>${a.empCode}</td><td>${a.name}</td>
+      ${isAgent ? '' : `<td><b>${a.bu}</b></td><td>${a.supervisor}</td>`}
+      ${visibleDates.map(d => {
+        const s = a.shifts[d.iso] || '';
+        const isLocked = restrictedRequester && d.iso <= todayIso;
+        const cls = getShiftClass(s);
+        if (isAgent || isViewer) {
+          return `<td><div class="shift-cell ${cls} shift-readonly" title="View only">${s || '-'}</div></td>`;
+        }
+        if (isLocked) {
+          return `<td><div class="shift-cell shift-locked" onclick="showLockedMsg()">${s || '-'}</div></td>`;
+        }
+        return `<td><div class="shift-cell ${cls}" onclick="openRequestModal('${a.empCode}','${(a.name || '').replace(/'/g, "\'")}','${d.iso}','${d.display}','${s}')">${s || '-'}</div></td>`;
+      }).join('')}
+    </tr>
+  `).join('') || '<tr><td colspan="100" style="text-align:center;padding:20px;color:#999;">No agents found</td></tr>';
+}
+
+function clearAgentsFilters() {
+  const ids = ['searchAgent', 'filterBU', 'filterSupervisor', 'filterDateShift', 'filterDateFrom', 'filterDateTo'];
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      setFilterValues(el, []);
+      el.classList.remove('has-value');
+    }
+  });
+  setAgentDatePill('all');
+  filterAgents();
+}
+
+function setAgentDatePill(mode) {
+  document.querySelectorAll('.excel-date-pill').forEach(p => p.classList.remove('is-active'));
+  const fromEl = document.getElementById('filterDateFrom');
+  const toEl = document.getElementById('filterDateTo');
+
+  if (mode === 'all') {
+    const p = document.getElementById('pillAllDates');
+    if (p) p.classList.add('is-active');
+    if (fromEl) fromEl.value = '';
+    if (toEl) toEl.value = '';
+  } else if (mode === 'today') {
+    const p = document.getElementById('pillTodayOnwards');
+    if (p) p.classList.add('is-active');
+    const tomorrowDates = allDates.filter(d => d.iso > todayIso);
+    if (tomorrowDates.length && fromEl) fromEl.value = tomorrowDates[0].iso;
+    if (toEl) toEl.value = '';
+  } else if (mode === 'next7') {
+    const p = document.getElementById('pillNext7');
+    if (p) p.classList.add('is-active');
+    const upcoming = allDates.filter(d => d.iso > todayIso);
+    if (upcoming.length && fromEl) fromEl.value = upcoming[0].iso;
+    if (upcoming.length > 7 && toEl) toEl.value = upcoming[6].iso;
+    else if (upcoming.length && toEl) toEl.value = upcoming[upcoming.length - 1].iso;
+  }
+  filterAgents();
+}
+
+function showLockedMsg() {
+  toast('Requests only allowed from tomorrow onwards', 'error');
+}
+
+// ============ REQUEST MODAL ============
+function openRequestModal(empCode, empName, dateIso, dateDisplay, oldShift) {
+  if (currentUser.role === 'Agent' || currentUser.role === 'Viewer') {
+    toast('Your account has view-only access.', 'error');
+    return;
+  }
+
+  if ((currentUserHasRole('Supervisor') || currentUserHasRole('Manager')) && dateIso <= todayIso) {
+    showLockedMsg();
+    return;
+  }
+
+  const shiftOptionsHtml = SHIFT_OPTIONS
+    .map(s => `<option value="${s}" ${s === oldShift ? 'disabled' : ''}>${s}</option>`)
+    .join('');
+
+  document.getElementById('modalWrap').innerHTML = `
+    <div class="modal">
+      <div class="modal-box">
+        <h3>Raise Shift Change Request</h3>
+        <p><b>Employee:</b> ${empName} <span style="color:#999;">(${empCode})</span></p>
+        <p><b>Date:</b> ${dateDisplay}</p>
+        <p><b>Current Shift:</b> <span class="badge badge-pending">${oldShift || 'Not set'}</span></p>
+        <label style="font-size:12px;color:#666;margin-top:8px;display:block;">Select New Shift:</label>
+        <select id="newShiftDropdown" onchange="handleShiftSelect()">
+          <option value="">-- Choose a shift --</option>
+          ${shiftOptionsHtml}
+          <option value="__custom__"> Custom (type manually)</option>
+        </select>
+        <input type="text" id="newShiftCustom" placeholder="Enter custom shift" style="display:none;"/>
+        <label style="font-size:12px;color:#666;margin-top:8px;display:block;">Reason:</label>
+        <textarea id="reason" placeholder="Reason for change (required)"></textarea>
+        <div class="modal-actions">
+          <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+          <button class="btn btn-primary" onclick="submitRequest('${empCode}','${empName.replace(/'/g, "\\'")}','${dateIso}','${oldShift}')">Submit</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function handleShiftSelect() {
+  const dropdown = document.getElementById('newShiftDropdown');
+  const custom = document.getElementById('newShiftCustom');
+  if (dropdown.value === '__custom__') {
+    custom.style.display = 'block';
+    custom.focus();
+  } else {
+    custom.style.display = 'none';
+    custom.value = '';
+  }
+}
+
+function closeModal() {
+  document.getElementById('modalWrap').innerHTML = '';
+  checkForAppUpdates(true);
+  schedulePendingRefresh();
+}
+
+function submitRequest(empCode, empName, date, oldShift) {
+  const dropdown = document.getElementById('newShiftDropdown');
+  const custom = document.getElementById('newShiftCustom');
+  let newShift = dropdown.value;
+  if (newShift === '__custom__') newShift = custom.value.trim();
+  const reason = document.getElementById('reason').value.trim();
+
+  if (!newShift) {
+    toast('Please select or enter new shift', 'error');
+    return;
+  }
+  if (!reason) {
+    toast('Please enter reason', 'error');
+    return;
+  }
+  if (newShift === oldShift) {
+    toast('New shift is same as old', 'error');
+    return;
+  }
+
+  const dateObj = allDates.find(d => d.iso === date);
+  const dateDisplay = dateObj ? (dateObj.display + ' (' + (dateObj.day || getDayName(date)) + ')') : date;
+
+  showConfirmationPopup({
+    title: 'Confirm Shift Change Request',
+    message: 'Please review the shift change request before submitting:',
+    details: [
+      { label: 'Employee', value: `${empName} (${empCode})` },
+      { label: 'Date', value: dateDisplay },
+      { label: 'Shift Change', value: `${oldShift || '(empty)'} ➔ ${newShift}`, highlight: true },
+      { label: 'Reason', value: reason }
+    ],
+    confirmText: 'Confirm & Submit',
+    onConfirm: function() {
+      beginMutation();
+      google.script.run
+        .withSuccessHandler(res => {
+          if (res.success) {
+            closeModal();
+            completeMutation(res);
+            showSuccessPopup({
+              title: 'Submission Successful!',
+              message: currentUserHasRole('Manager') && !currentUserHasRole('Admin')
+                ? 'Your shift change request has been submitted directly to Admin for approval.'
+                : 'Your shift change request has been submitted successfully.',
+              details: [
+                { label: 'Request ID', value: res.requestId },
+                { label: 'Status', value: res.message || 'Submitted for approval' },
+                ...(res.emailWarning ? [{ label: 'Email Note', value: res.emailWarning }] : [])
+              ]
+            });
+          } else {
+            rejectMutation(res.message || 'Failed');
+          }
+        })
+        .withFailureHandler(err => failMutation(err, false))
+        .raiseRequest({ empCode, empName, date, oldShift, newShift, reason });
+    }
+  });
+}
+
+// ============ NEW REQUEST (MANY AGENTS / MANY DATES IN ONE REQUEST) ============
+// One request can carry many agents, many dates and even a different shift on
+// every date. Supervisor requests route through Manager then Admin; Manager
+// requests route directly to Admin.
+let bulkSelection = { agents: {}, dates: {}, dateShifts: {}, reason: '' };
+let bulkAutoSelectState = { search: '', pendingCode: '', skippedCode: '' };
+let bulkShownAgentCount = 0;
+
+function escapeAttr_(value) {
+  return (value === null || value === undefined ? '' : value.toString())
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function openBulkRequestModal() {
+  if (currentUser.role === 'Agent' || currentUser.role === 'Viewer') {
+    toast('Your account has view-only access.', 'error');
+    return;
+  }
+
+  bulkSelection = { agents: {}, dates: {}, dateShifts: {}, reason: '' };
+  bulkAutoSelectState = { search: '', pendingCode: '', skippedCode: '' };
+
+  const requestable = allDates.filter(d => d.iso > todayIso);
+  if (requestable.length === 0) {
+    toast('No requestable dates left in this month. Ask an Admin to add next month dates in @ALL.', 'error');
+    return;
+  }
+
+  const shiftOptionsHtml = SHIFT_OPTIONS
+    .map(s => `<option value="${escapeAttr_(s)}">${s}</option>`)
+    .join('');
+
+  document.getElementById('modalWrap').innerHTML = `
+    <div class="modal modal-scroll">
+      <div class="modal-box modal-box-lg">
+        <div class="modal-head">
+          <h3>New Shift Change Request</h3>
+        </div>
+
+        <div class="modal-body">
+          <div class="bulk-section" style="margin-top:0;">
+            <div class="bulk-section-head">
+              <span class="bulk-title">1. Agents</span>
+              <span class="bulk-count" id="bulkAgentCount"></span>
+              <input type="text" id="bulkAgentSearch" placeholder="Search name / emp code to select fast"
+                oninput="renderBulkAgentList()" style="width:250px;margin-left:auto;"/>
+              <button class="btn btn-secondary" onclick="bulkSelectAllAgents(true)">Select all shown</button>
+              <button class="btn btn-secondary" onclick="bulkSelectAllAgents(false)">Clear agents</button>
+            </div>
+            <div class="bulk-list-wrap" id="bulkAgentList"></div>
+          </div>
+
+          <div class="bulk-section">
+            <div class="bulk-section-head">
+              <span class="bulk-title">2. Dates</span>
+              <span class="bulk-count" id="bulkDateCount"></span>
+              <span style="margin-left:auto;font-size:12px;color:#64748b;">From</span>
+              <input type="date" id="bulkFrom" onchange="bulkApplyDateRange()" oninput="bulkApplyDateRange()"/>
+              <span style="font-size:12px;color:#64748b;">To</span>
+              <input type="date" id="bulkTo" onchange="bulkApplyDateRange()" oninput="bulkApplyDateRange()"/>
+              <span class="bulk-count" id="bulkRangeHint"></span>
+              <button class="btn btn-secondary" onclick="bulkSelectAllDates(true)">Select all shown</button>
+              <button class="btn btn-secondary" onclick="bulkSelectAllDates(false)">Clear dates</button>
+            </div>
+            <div class="bulk-chips" id="bulkDateList"></div>
+          </div>
+
+          <div class="bulk-section">
+            <div class="bulk-section-head">
+              <span class="bulk-title">3. Shift</span>
+              <span class="bulk-count">every date can be different</span>
+            </div>
+            <div class="bulk-shift-grid">
+              <div>
+                <label class="bulk-label" for="bulkShift">Quick fill: one shift for all selected dates</label>
+                <select id="bulkShift" onchange="bulkGlobalShiftChanged()" style="width:100%;">
+                  <option value="">-- Choose a shift --</option>
+                  ${shiftOptionsHtml}
+                  <option value="__custom__">Custom (type manually)</option>
+                </select>
+                <input type="text" id="bulkShiftCustom" placeholder="Enter custom shift"
+                  oninput="bulkGlobalCustomTyped()" style="display:none;margin-top:8px;width:100%;"/>
+              </div>
+              <div>
+                <label class="bulk-label">Per date shift (change only the days you need)</label>
+                <div class="bulk-dateshift-list" id="bulkDateShiftList"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bulk-section">
+            <label class="bulk-label" for="bulkReason">4. Reason (required)</label>
+            <textarea id="bulkReason" placeholder="Reason for these changes"
+              style="min-height:42px;width:100%;"></textarea>
+          </div>
+
+          <p id="bulkSummary"></p>
+          <div id="bulkPreview"></div>
+        </div>
+
+        <div class="modal-actions">
+          <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+          <button class="btn btn-primary" onclick="submitBulkRequest()">Submit as One Request</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  renderBulkAgentList();
+  renderBulkDateList();
+  renderBulkDateShiftList();
+  updateBulkSummary();
+}
+
+function updateAgentSelCount() {
+  const el = document.getElementById('bulkAgentCount');
+  if (!el) return;
+  el.innerText = Object.keys(bulkSelection.agents).length + ' selected | ' + bulkShownAgentCount + ' shown';
+}
+
+function renderBulkAgentList() {
+  const searchEl = document.getElementById('bulkAgentSearch');
+  const q = searchEl ? searchEl.value.toLowerCase().trim() : '';
+  const list = allAgents.filter(a =>
+    !q || (a.name || '').toLowerCase().includes(q) || (a.empCode || '').toString().toLowerCase().includes(q)
+  );
+  bulkShownAgentCount = list.length;
+
+  // A search that matches exactly one agent selects that agent, so a supervisor
+  // can find a person and move on without a second click. Un-ticking it is
+  // respected until the search text changes.
+  if (q && list.length === 1) {
+    const only = list[0];
+    if (bulkAutoSelectState.search !== q) {
+      bulkAutoSelectState.search = q;
+      bulkAutoSelectState.pendingCode = only.empCode;
+      bulkAutoSelectState.skippedCode = '';
+    }
+    if (bulkAutoSelectState.pendingCode === only.empCode &&
+        bulkAutoSelectState.skippedCode !== only.empCode &&
+        !bulkSelection.agents[only.empCode]) {
+      bulkSelection.agents[only.empCode] = true;
+      toast('Selected automatically: ' + only.name);
+    }
+  }
+  if (!q) {
+    bulkAutoSelectState = { search: '', pendingCode: '', skippedCode: '' };
+  }
+
+  document.getElementById('bulkAgentList').innerHTML = `
+    <table>
+      <thead><tr><th style="width:44px;"></th><th>Emp Code</th><th>Name</th><th>BU</th></tr></thead>
+      <tbody>
+        ${list.map(a => `
+          <tr class="bulk-agent-row${bulkSelection.agents[a.empCode] ? ' is-selected' : ''}"
+              onclick="bulkRowClick(event,'${escapeAttr_(a.empCode)}')">
+            <td><input type="checkbox" class="bulkAgentChk bulk-check" data-code="${escapeAttr_(a.empCode)}"
+              ${bulkSelection.agents[a.empCode] ? 'checked' : ''} onchange="bulkToggleAgent(this)"/></td>
+            <td>${a.empCode}</td>
+            <td>${a.name}</td>
+            <td>${a.bu || '-'}</td>
+          </tr>
+        `).join('') || '<tr><td colspan="4" style="text-align:center;color:#999;padding:14px;">No agents found</td></tr>'}
+      </tbody>
+    </table>
+  `;
+
+  updateAgentSelCount();
+}
+
+function bulkRowClick(event, code) {
+  const target = event && event.target;
+  if (target && target.tagName === 'INPUT') return;
+  const row = event && event.currentTarget;
+  const box = row && row.querySelector ? row.querySelector('input.bulkAgentChk') : null;
+  if (!box) return;
+  box.checked = !box.checked;
+  bulkToggleAgent(box);
+}
+
+function bulkToggleAgent(checkbox) {
+  const code = checkbox.dataset.code;
+  const row = checkbox.closest ? checkbox.closest('.bulk-agent-row') : null;
+
+  if (checkbox.checked) {
+    bulkSelection.agents[code] = true;
+    if (row && row.classList) row.classList.add('is-selected');
+  } else {
+    delete bulkSelection.agents[code];
+    if (row && row.classList) row.classList.remove('is-selected');
+    // Respect an explicit un-tick of the auto-selected agent.
+    if (bulkAutoSelectState.pendingCode === code) bulkAutoSelectState.skippedCode = code;
+  }
+
+  updateAgentSelCount();
+  updateBulkSummary();
+}
+
+function bulkSelectAllAgents(select) {
+  const boxes = document.querySelectorAll('.bulkAgentChk');
+  Array.prototype.forEach.call(boxes, function (chk) {
+    chk.checked = select;
+    if (select) {
+      bulkSelection.agents[chk.dataset.code] = true;
+    } else {
+      delete bulkSelection.agents[chk.dataset.code];
+    }
+    const row = chk.closest ? chk.closest('.bulk-agent-row') : null;
+    if (row && row.classList) {
+      if (select) { row.classList.add('is-selected'); } else { row.classList.remove('is-selected'); }
+    }
+  });
+  updateAgentSelCount();
+  updateBulkSummary();
+}
+
+// Keeps the From and To boxes inside the requestable dates and makes sure To is
+// never earlier than From. Called after every re-render so nothing resets it.
+function bulkSyncRangeConstraints() {
+  const fromEl = document.getElementById('bulkFrom');
+  const toEl = document.getElementById('bulkTo');
+  if (!fromEl || !toEl) return;
+
+  const requestable = allDates.filter(d => d.iso > todayIso).map(d => d.iso);
+  const firstIso = requestable[0] || '';
+  const lastIso = requestable[requestable.length - 1] || '';
+
+  fromEl.min = firstIso;
+  fromEl.max = toEl.value || lastIso;
+  toEl.min = fromEl.value || firstIso;
+  toEl.max = lastIso;
+}
+
+function renderBulkDateList() {
+  const requestable = allDates.filter(d => d.iso > todayIso);
+  const isoList = requestable.map(d => d.iso);
+
+  bulkSyncRangeConstraints();
+
+  document.getElementById('bulkDateList').innerHTML = requestable.map(d => `
+    <label class="bulk-chip${bulkSelection.dates[d.iso] ? ' is-selected' : ''}">
+      <input type="checkbox" class="bulkDateChk bulk-check" data-iso="${d.iso}"
+        ${bulkSelection.dates[d.iso] ? 'checked' : ''} onchange="bulkToggleDate(this)"/>
+      ${d.display}
+    </label>
+  `).join('') || '<span style="color:#999;font-size:12px;">No dates available for requests.</span>';
+
+  const dateCountEl = document.getElementById('bulkDateCount');
+  if (dateCountEl) {
+    dateCountEl.innerText = Object.keys(bulkSelection.dates).length + ' selected | ' + requestable.length + ' shown';
+  }
+}
+
+function bulkToggleDate(checkbox) {
+  const iso = checkbox.dataset.iso;
+  if (checkbox.checked) {
+    bulkSelection.dates[iso] = true;
+  } else {
+    delete bulkSelection.dates[iso];
+  }
+  renderBulkDateList();
+  renderBulkDateShiftList();
+  updateBulkSummary();
+}
+
+function bulkSelectAllDates(select) {
+  allDates.filter(d => d.iso > todayIso).forEach(d => {
+    if (select) {
+      bulkSelection.dates[d.iso] = true;
+    } else {
+      delete bulkSelection.dates[d.iso];
+    }
+  });
+  renderBulkDateList();
+  renderBulkDateShiftList();
+  updateBulkSummary();
+}
+
+// The From / To boxes are a range tool. A range is applied only when BOTH ends
+// are chosen, and it REPLACES the current date selection instead of adding to
+// it. This is why picking only the From box no longer selects every date.
+function bulkApplyDateRange() {
+  const fromEl = document.getElementById('bulkFrom');
+  const toEl = document.getElementById('bulkTo');
+  if (!fromEl || !toEl) return;
+
+  let from = fromEl.value;
+  let to = toEl.value;
+  const hint = document.getElementById('bulkRangeHint');
+
+  if (!from || !to) {
+    bulkSyncRangeConstraints();
+    if (hint) {
+      hint.innerText = from
+        ? 'Now pick the To date'
+        : (to ? 'Now pick the From date' : '');
+    }
+    return;
+  }
+
+  // If the two ends are the wrong way round, swap them silently.
+  if (from > to) {
+    const swap = from;
+    from = to;
+    to = swap;
+    fromEl.value = from;
+    toEl.value = to;
+  }
+
+  if (hint) hint.innerText = '';
+
+  const requestable = allDates.filter(d => d.iso > todayIso).map(d => d.iso);
+
+  // Replace the selection with exactly this range.
+  bulkSelection.dates = {};
+  Object.keys(bulkSelection.dateShifts).forEach(function (iso) {
+    if (iso < from || iso > to) delete bulkSelection.dateShifts[iso];
+  });
+
+  let matched = 0;
+  requestable.forEach(function (iso) {
+    if (iso >= from && iso <= to) {
+      bulkSelection.dates[iso] = true;
+      matched++;
+    }
+  });
+
+  renderBulkDateList();
+  bulkSyncRangeConstraints();
+  renderBulkDateShiftList();
+  updateBulkSummary();
+
+  if (matched === 0) {
+    toast('No requestable date falls in that range. Dates can only be picked after today.', 'error');
+  } else {
+    toast(matched + ' date(s) selected: ' + formatUploadDateHeader_(from) + ' to ' + formatUploadDateHeader_(to));
+  }
+}
+
+// ---------- per date shifts ----------
+function readBulkGlobalShift() {
+  const dropdown = document.getElementById('bulkShift');
+  if (!dropdown) return '';
+  if (dropdown.value === '__custom__') {
+    const custom = document.getElementById('bulkShiftCustom');
+    return custom ? custom.value.trim() : '';
+  }
+  return dropdown.value;
+}
+
+function bulkGlobalShiftChanged() {
+  const dropdown = document.getElementById('bulkShift');
+  const custom = document.getElementById('bulkShiftCustom');
+  if (dropdown.value === '__custom__') {
+    custom.style.display = 'block';
+    custom.focus();
+  } else {
+    custom.style.display = 'none';
+    custom.value = '';
+  }
+  bulkApplyShiftToAll();
+}
+
+function bulkGlobalCustomTyped() {
+  bulkApplyShiftToAll();
+}
+
+// The quick fill box replaces every per-date choice with the same shift.
+function bulkApplyShiftToAll() {
+  const globalShift = readBulkGlobalShift();
+  if (!globalShift) {
+    renderBulkDateShiftList();
+    updateBulkSummary();
+    return;
+  }
+  Object.keys(bulkSelection.dates).forEach(iso => { delete bulkSelection.dateShifts[iso]; });
+  renderBulkDateShiftList();
+  updateBulkSummary();
+}
+
+// Effective shift for one date: its own choice, otherwise the quick fill value.
+function bulkDateShiftValue(iso) {
+  const explicit = bulkSelection.dateShifts[iso];
+  if (explicit) return explicit;
+  return readBulkGlobalShift();
+}
+
+function renderBulkDateShiftList() {
+  const container = document.getElementById('bulkDateShiftList');
+  if (!container) return;
+
+  const selected = Object.keys(bulkSelection.dates).sort();
+  const globalShift = readBulkGlobalShift();
+
+  if (selected.length === 0) {
+    container.innerHTML = '<span style="color:#94a3b8;font-size:12px;">Tick the dates above first.</span>';
+    return;
+  }
+
+  container.innerHTML = selected.map(iso => {
+    const explicit = bulkSelection.dateShifts[iso] || '';
+    const isCustom = !!explicit && SHIFT_OPTIONS.indexOf(explicit) === -1;
+    const effective = explicit || globalShift;
+    const mixed = !!effective && !!globalShift && effective !== globalShift;
+
+    const options = SHIFT_OPTIONS.map(s =>
+      `<option value="${escapeAttr_(s)}"${explicit === s ? ' selected' : ''}>${s}</option>`
+    ).join('');
+
+    return `
+      <div class="bulk-dateshift-row${mixed ? ' is-mixed' : ''}" data-iso="${iso}">
+        <span class="bulk-dateshift-date">${formatUploadDateHeader_(iso)}</span>
+        <select class="bulk-dateshift-select" style="${isCustom ? 'display:none;' : ''}"
+          onchange="bulkDateShiftChanged('${iso}', this)">
+          <option value="">Same as quick fill${globalShift ? ' (' + escapeAttr_(globalShift) + ')' : ''}</option>
+          ${options}
+          <option value="__custom__"${isCustom ? ' selected' : ''}>Custom</option>
+        </select>
+        <input type="text" class="bulk-dateshift-custom" style="${isCustom ? '' : 'display:none;'}"
+          value="${escapeAttr_(explicit)}" placeholder="Custom shift"
+          oninput="bulkDateCustomTyped('${iso}', this)"/>
+        ${isCustom ? `<button class="bulk-mini" onclick="bulkDateBackToPresets('${iso}')">List</button>` : ''}
+      </div>
+    `;
+  }).join('');
+}
+
+function bulkDateShiftChanged(iso, selectEl) {
+  const row = selectEl.closest ? selectEl.closest('.bulk-dateshift-row') : null;
+  if (selectEl.value === '__custom__') {
+    bulkSelection.dateShifts[iso] = bulkSelection.dateShifts[iso] || '';
+    renderBulkDateShiftList();
+    const input = row && row.parentNode ? null : null;
+    const freshInput = document.querySelector('.bulk-dateshift-row[data-iso="' + iso + '"] .bulk-dateshift-custom');
+    if (freshInput) freshInput.focus();
+    updateBulkSummary();
+    return;
+  }
+
+  if (selectEl.value) {
+    bulkSelection.dateShifts[iso] = selectEl.value;
+  } else {
+    delete bulkSelection.dateShifts[iso];
+  }
+  renderBulkDateShiftList();
+  updateBulkSummary();
+}
+
+function bulkDateCustomTyped(iso, inputEl) {
+  bulkSelection.dateShifts[iso] = inputEl.value.trim();
+  updateBulkSummary();
+}
+
+function bulkDateBackToPresets(iso) {
+  delete bulkSelection.dateShifts[iso];
+  renderBulkDateShiftList();
+  updateBulkSummary();
+}
+
+// ---------- build and preview ----------
+function bulkBuildChanges() {
+  const dateKeys = Object.keys(bulkSelection.dates).sort();
+  const agentCodes = Object.keys(bulkSelection.agents);
+  const changes = [];
+
+  agentCodes.forEach(code => {
+    const agent = allAgents.find(a => a.empCode === code);
+    if (!agent) return;
+    dateKeys.forEach(iso => {
+      changes.push({
+        empCode: agent.empCode,
+        empName: agent.name,
+        bu: agent.bu,
+        date: iso,
+        oldShift: (agent.shifts && agent.shifts[iso]) || '',
+        newShift: bulkDateShiftValue(iso) || ''
+      });
+    });
+  });
+  return changes;
+}
+
+function bulkShiftSummary() {
+  const dateKeys = Object.keys(bulkSelection.dates).sort();
+  const used = [];
+  let missing = 0;
+  dateKeys.forEach(iso => {
+    const shift = bulkDateShiftValue(iso);
+    if (!shift) { missing++; return; }
+    if (used.indexOf(shift) === -1) used.push(shift);
+  });
+  return { shifts: used, missing: missing, dateCount: dateKeys.length };
+}
+
+function updateBulkSummary() {
+  const summaryEl = document.getElementById('bulkSummary');
+  if (!summaryEl) return;
+
+  const agentCount = Object.keys(bulkSelection.agents).length;
+  const dateCount = Object.keys(bulkSelection.dates).length;
+  const total = agentCount * dateCount;
+  const info = bulkShiftSummary();
+
+  let shiftText;
+  if (info.missing > 0) {
+    shiftText = `| <span style="color:#b91c1c;">${info.missing} date(s) still need a shift</span>`;
+  } else if (info.shifts.length === 0) {
+    shiftText = '| Shift: not selected yet';
+  } else if (info.shifts.length === 1) {
+    shiftText = `| Shift: <b>${info.shifts[0]}</b>`;
+  } else {
+    shiftText = `| Shifts: <b>Mixed</b> (${info.shifts.join(', ')})`;
+  }
+
+  summaryEl.innerHTML = `Selected: <b>${agentCount}</b> agent(s) x <b>${dateCount}</b> date(s) = <b>${total}</b> change(s) ${shiftText}`;
+
+  const previewEl = document.getElementById('bulkPreview');
+  if (!previewEl) return;
+
+  if (total === 0) {
+    previewEl.innerHTML = '';
+    return;
+  }
+
+  const dateKeys = Object.keys(bulkSelection.dates).sort();
+  const agentCodes = Object.keys(bulkSelection.agents).sort();
+
+  previewEl.innerHTML = `
+    <div style="font-size:12px;color:#64748b;margin:14px 0 0;">Preview - one row per agent, one column per date</div>
+    <div class="bulk-preview-wrap">
+      <table class="batch-pivot-table">
+        <thead>
+          <tr>
+            <th>Emp Code</th><th>Name</th>
+            ${dateKeys.map(iso => `<th class="batch-date-header">${formatUploadDateHeader_(iso)}${
+              bulkDateShiftValue(iso) ? `<br><small style="font-weight:400;color:#64748b;">${escapeAttr_(bulkDateShiftValue(iso))}</small>` : ''
+            }</th>`).join('')}
+          </tr>
+        </thead>
+        <tbody>
+          ${agentCodes.map(code => {
+            const agent = allAgents.find(a => a.empCode === code);
+            if (!agent) return '';
+            return `<tr>
+              <td>${agent.empCode}</td>
+              <td>${agent.name}</td>
+              ${dateKeys.map(iso => {
+                const shift = bulkDateShiftValue(iso);
+                return `<td class="batch-date-cell">${shift ? shiftCellHtml(shift) : '<span class="batch-empty-cell">-</span>'}</td>`;
+              }).join('')}
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function submitBulkRequest() {
+  const reasonEl = document.getElementById('bulkReason');
+  const reason = reasonEl ? reasonEl.value.trim() : '';
+  const changes = bulkBuildChanges();
+  const info = bulkShiftSummary();
+
+  if (changes.length === 0) {
+    toast('Select at least one agent and one date', 'error');
+    return;
+  }
+  if (info.missing > 0) {
+    toast(info.missing + ' selected date(s) still need a shift. Fill the quick box or set them one by one.', 'error');
+    return;
+  }
+  if (!reason) {
+    toast('Please enter a reason', 'error');
+    return;
+  }
+
+  const unchanged = changes.filter(c => c.oldShift && c.oldShift === c.newShift);
+  const shiftText = info.shifts.length === 1 ? info.shifts[0] : 'Mixed shifts (' + info.shifts.join(', ') + ')';
+
+  const detailsList = [
+    { label: 'Total Agents', value: `${info.agentCount} agent(s)` },
+    { label: 'Total Dates', value: `${info.dateCount} date(s)` },
+    { label: 'Total Changes', value: `${changes.length} shift change(s)`, highlight: true },
+    { label: 'Shift(s)', value: shiftText },
+    { label: 'Reason', value: reason }
+  ];
+
+  if (unchanged.length > 0) {
+    detailsList.push({ label: 'Note', value: `${unchanged.length} cell(s) already have the selected shift` });
+  }
+
+  showConfirmationPopup({
+    title: 'Confirm Bulk Shift Change Request',
+    message: 'Please review the bulk shift change details before submitting:',
+    details: detailsList,
+    confirmText: 'Confirm & Submit',
+    onConfirm: function() {
+      changes.forEach(c => { c.reason = reason; });
+      beginMutation();
+      google.script.run
+        .withSuccessHandler(res => {
+          if (res.success) {
+            closeModal();
+            completeMutation(res);
+            showSuccessPopup({
+              title: 'Submission Successful!',
+              message: 'Your bulk shift change request has been submitted successfully.',
+              details: [
+                { label: 'Request ID', value: res.requestId },
+                { label: 'Total Changes', value: `${res.changeCount || changes.length} shift change(s)` },
+                { label: 'Status', value: res.message || 'Submitted for approval' },
+                ...(res.emailWarning ? [{ label: 'Email Note', value: res.emailWarning }] : [])
+              ]
+            });
+          } else {
+            rejectMutation(res.message || 'Failed');
+          }
+        })
+        .withFailureHandler(err => failMutation(err, false))
+        .raiseRequest({ changes: changes });
+    }
+  });
+}
+
+// ============ REQUESTS VIEW ============
+// Requests load 100 groups at a time. A page costs about 125 KB instead of the
+// whole history, and older requests are one click away with Load more.
+const REQUEST_PAGE_SIZE = 100;
+
+function loadRequests(options) {
+  const idx = getNavIndexForAction('loadRequests');
+  const context = beginViewLoad('requests', idx, 'Loading requests...', options);
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!isCurrentViewLoad(context)) return;
+      rememberSyncState(res);
+      renderRequests(res, context.state);
+      finishViewLoad(context);
+    })
+    .withFailureHandler(err => failViewLoad(context, err))
+    .getRequests({ limit: REQUEST_PAGE_SIZE, offset: 0 });
+}
+
+function loadMoreRequests() {
+  const offset = window._reqOffset || 0;
+  const footer = document.getElementById('reqFooter');
+  if (footer) footer.innerHTML = '<span style="color:#999;">Loading more...</span>';
+
+  google.script.run
+    .withSuccessHandler(res => {
+      if (activeView !== 'requests') return;
+      rememberSyncState(res);
+      window._allReqs = (window._allReqs || []).concat(res.requests);
+      window._reqTotal = res.total;
+      window._reqHasMore = res.hasMore;
+      window._reqOffset = res.offset + res.requests.length;
+      renderReqTable();
+      updateRequestsFooter();
+    })
+    .withFailureHandler(err => {
+      toast((err && err.message) || 'Unable to load more requests', 'error');
+      updateRequestsFooter();
+    })
+    .getRequests({ limit: REQUEST_PAGE_SIZE, offset: offset });
+}
+
+function updateRequestsFooter() {
+  const footer = document.getElementById('reqFooter');
+  if (!footer) return;
+
+  const shown = (window._allReqs || []).length;
+  const total = window._reqTotal || shown;
+  const more = !!window._reqHasMore;
+
+  footer.innerHTML =
+    '<span style="color:#64748b;font-size:12px;">Showing <b>' + shown + '</b> of <b>' + total + '</b> requests ' +
+    (shown < total ? '(newest first)' : '') + '</span>' +
+    (more
+      ? '<button class="btn btn-secondary" style="margin-left:auto;" onclick="loadMoreRequests()">Load ' +
+        Math.min(REQUEST_PAGE_SIZE, Math.max(total - shown, 0)) + ' more</button>'
+      : '<span style="margin-left:auto;color:#64748b;font-size:12px;">All requests loaded</span>');
+}
+
+function requestStatusBadgeClass(status) {
+  const value = (status || '').toLowerCase();
+  if (value.includes('approved')) return 'approved';
+  if (value.includes('rejected')) return 'rejected';
+  return 'pending';
+}
+
+function renderRequests(res, savedState) {
+  const reqs = (res && res.requests) ? res.requests : [];
+  const counts = (res && res.counts) ? res.counts : null;
+  const pendingManager = counts ? counts.pendingManager : reqs.filter(r => r.status === 'Pending Manager').length;
+  const pendingAdmin = counts ? counts.pendingAdmin : reqs.filter(r => r.status === 'Pending Admin' || r.status === 'Pending').length;
+  const approved = counts ? counts.approved : reqs.filter(r => r.status === 'Approved').length;
+  const rejected = counts ? counts.rejected : reqs.filter(r => (r.status || '').toLowerCase().includes('rejected')).length;
+  const totalRequests = (res && typeof res.total === 'number') ? res.total : reqs.length;
+  const bus = [...new Set(reqs.map(r => r.bu))].filter(Boolean).sort();
+  const supervisors = [...new Set(reqs.map(r => r.supervisor))].filter(Boolean).sort();
+  const statuses = [...new Set(reqs.map(r => r.status))].filter(Boolean).sort();
+  const shifts = [...new Set(reqs.map(r => r.newShift))].filter(Boolean).sort();
+  const isAdmin = currentUser.role === 'Admin';
+
+  const html = `
+    <div class="stats-row">
+      <div class="stat-card stat-total"><h3>${totalRequests}</h3><p>Total Requests</p></div>
+      <div class="stat-card stat-pending"><h3>${pendingManager}</h3><p>Pending Manager</p></div>
+      <div class="stat-card stat-pending"><h3>${pendingAdmin}</h3><p>Pending Admin</p></div>
+      <div class="stat-card stat-approved"><h3>${approved}</h3><p>Approved</p></div>
+      <div class="stat-card stat-rejected"><h3>${rejected}</h3><p>Rejected</p></div>
+    </div>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
+        <h2 style="margin:0;">Shift Change Requests <span style="color:#999;font-size:14px;">(showing ${reqs.length} of ${totalRequests})</span></h2>
+      </div>
+
+      <!-- FILTERS FOR REQUESTS -->
+      <div class="excel-filter-card">
+        <div class="excel-filter-header">
+          <span id="reqFilterStats" class="excel-filter-stats"></span>
+        </div>
+        <div class="excel-filter-row">
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Agent:</span>
+            <input type="text" id="reqSearch" class="excel-filter-control" placeholder="Search employee / ID" oninput="renderReqTable()" style="width:160px;"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Date From:</span>
+            <input type="date" id="reqDateFrom" class="excel-filter-control" onchange="renderReqTable()"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">To:</span>
+            <input type="date" id="reqDateTo" class="excel-filter-control" onchange="renderReqTable()"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">BU:</span>
+            <select id="reqBU" class="excel-filter-control" onchange="renderReqTable()" data-multi-filter="true">
+              <option value="">All BUs (${bus.length})</option>
+              ${bus.map(b => `<option value="${b}">${b}</option>`).join('')}
+            </select>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Supervisor:</span>
+            <select id="reqSupervisor" class="excel-filter-control" onchange="renderReqTable()" data-multi-filter="true">
+              <option value="">All Supervisors (${supervisors.length})</option>
+              ${supervisors.map(s => `<option value="${s}">${s}</option>`).join('')}
+            </select>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Status:</span>
+            <select id="reqStatus" class="excel-filter-control" onchange="renderReqTable()" data-multi-filter="true">
+              <option value="">All Status (${statuses.length})</option>
+              ${statuses.map(status => `<option value="${status}">${status}</option>`).join('')}
+            </select>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Shift:</span>
+            <select id="reqShift" class="excel-filter-control" onchange="renderReqTable()" data-multi-filter="true">
+              <option value="">All Shifts</option>
+              ${shifts.map(s => `<option value="${s}">${s}</option>`).join('')}
+            </select>
+          </div>
+          <button type="button" class="btn-excel-clear" onclick="clearReqFilters()">&#x2715; Clear</button>
+        </div>
+      </div>
+
+      <!-- BULK ACTION BAR (FOR BOTH ADMIN AND USERS - REQ 3) -->
+      <div id="bulkActionBar" style="display:none;background:#e7f3ff;padding:12px 15px;border-radius:6px;margin-bottom:12px;border-left:4px solid #667eea;">
+        <span style="font-weight:600;"><span id="selectedCount">0</span> selected</span>
+        <span style="float:right;">
+          ${isAdmin ? `
+            <button class="btn btn-success" onclick="bulkAction('Approve')">Approve Admin-pending</button>
+            <button class="btn btn-danger" onclick="bulkAction('Reject')">Reject Admin-pending</button>
+          ` : ''}
+          <button class="btn btn-warning" onclick="bulkDelete()">Delete Selected</button>
+          <button class="btn btn-secondary" onclick="clearSelections()">Clear</button>
+        </span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th style="width:40px;"><input type="checkbox" id="selectAllChk" onchange="toggleSelectAll()"/></th>
+            <th>Request ID</th><th>Time</th><th>Supervisor</th><th>Employee / Changes</th><th>BU</th>
+            <th>Date</th><th>Old Shift</th><th>New Shift</th><th>Reason</th>
+            <th>Manager Stage</th><th>Status</th>${isAdmin ? '<th>Admin Action</th>' : '<th>Action</th>'}
+          </tr></thead>
+          <tbody id="reqBody"></tbody>
+        </table>
+      </div>
+      <div id="reqFooter" style="display:flex;align-items:center;gap:12px;padding:10px 4px;"></div>
+    </div>
+  `;
+
+  document.getElementById('content').innerHTML = html;
+  window._allReqs = reqs;
+  window._reqTotal = totalRequests;
+  window._reqHasMore = !!(res && res.hasMore);
+  window._reqOffset = reqs.length;
+  restoreViewFields(savedState);
+  renderReqTable();
+  updateRequestsFooter();
+  restoreViewAfterRender(savedState);
+}
+
+function reqGroupById(id) {
+  return (window._allReqs || []).find(r => r.id === id);
+}
+
+function reqChangeRowsHtml(r) {
+  const changes = r.changes || [];
+  if (changes.length === 0) {
+    return '<tr><td colspan="100" style="color:#999;">No change details available.</td></tr>';
+  }
+  const rows = changes.map(c => `
+    <tr>
+      <td>${c.empCode || '-'}</td>
+      <td>${c.empName || '-'}</td>
+      <td>${c.bu || '-'}</td>
+      <td>${c.date || '-'}</td>
+      <td>${c.oldShift || '-'}</td>
+      <td>${c.newShift || '-'}</td>
+      <td style="max-width:220px;white-space:normal;">${c.reason || '-'}</td>
+    </tr>
+  `).join('');
+
+  return `
+    <tr>
+      <td colspan="100" style="padding:0;border:none;">
+        <div class="table-wrap" style="margin:8px 0;max-height:280px;">
+          <table>
+            <thead><tr>
+              <th>Emp Code</th><th>Name</th><th>BU</th><th>Date</th>
+              <th>Old Shift</th><th>New Shift</th><th>Reason</th>
+            </tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </td>
+    </tr>
+  `;
+}
+
+function toggleReqDetail(id) {
+  const row = document.getElementById('reqDetail_' + id);
+  if (!row) return;
+  row.style.display = row.style.display === 'none' || !row.style.display ? 'table-row' : 'none';
+}
+
+function renderReqTable() {
+  const searchEl = document.getElementById('reqSearch');
+  const statusEl = document.getElementById('reqStatus');
+  const buEl = document.getElementById('reqBU');
+  const supEl = document.getElementById('reqSupervisor');
+  const fromEl = document.getElementById('reqDateFrom');
+  const toEl = document.getElementById('reqDateTo');
+  const shiftEl = document.getElementById('reqShift');
+
+  const q = searchEl ? searchEl.value.toLowerCase().trim() : '';
+  const statuses = filterValues(statusEl);
+  const bus = filterValues(buEl);
+  const supervisors = filterValues(supEl);
+  const dateFrom = fromEl ? fromEl.value : '';
+  const dateTo = toEl ? toEl.value : '';
+  const shifts = filterValues(shiftEl);
+
+  [searchEl, statusEl, buEl, supEl, fromEl, toEl, shiftEl].forEach(el => {
+    if (el) el.classList.toggle('has-value', filterHasValue(el));
+  });
+
+  const isAdmin = currentUser.role === 'Admin';
+  const reqs = window._allReqs || [];
+
+  const filtered = reqs.filter(r => {
+    if (q) {
+      const matchName = (r.empName || '').toLowerCase().includes(q);
+      const matchSup = (r.supervisor || '').toLowerCase().includes(q);
+      const matchCode = (r.empCode || '').toString().toLowerCase().includes(q);
+      const matchId = (r.id || '').toLowerCase().includes(q);
+      const matchInChanges = (r.changes || []).some(c =>
+        (c.empName || '').toLowerCase().includes(q) ||
+        (c.empCode || '').toString().toLowerCase().includes(q)
+      );
+      if (!matchName && !matchSup && !matchCode && !matchId && !matchInChanges) return false;
+    }
+
+    if (statuses.length && !statuses.includes(r.status)) return false;
+
+    if (bus.length) {
+      const matchBu = bus.some(value => (r.bu || '').includes(value));
+      const matchChangesBu = (r.changes || []).some(c => bus.some(value => (c.bu || '').includes(value)));
+      if (!matchBu && !matchChangesBu) return false;
+    }
+
+    if (supervisors.length && !supervisors.includes(r.supervisor || '')) return false;
+
+    if (shifts.length) {
+      const matchShift = shifts.includes(r.newShift) || shifts.includes(r.oldShift);
+      const matchChangesShift = (r.changes || []).some(c => shifts.includes(c.newShift) || shifts.includes(c.oldShift));
+      if (!matchShift && !matchChangesShift) return false;
+    }
+
+    if (dateFrom || dateTo) {
+      let reqDates = [];
+      if (r.dates && r.dates.length) {
+        reqDates = r.dates;
+      } else if (r.changes && r.changes.length) {
+        reqDates = r.changes.map(c => c.date);
+      } else if (r.date) {
+        reqDates = [r.date];
+      }
+
+      const matchesDateRange = reqDates.some(dStr => {
+        if (!dStr) return false;
+        let dIso = '';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(dStr)) {
+          dIso = dStr;
+        } else {
+          const matched = allDates.find(ad => ad.display === dStr || ad.iso === dStr);
+          if (matched) dIso = matched.iso;
+        }
+        if (!dIso) {
+          const parsed = new Date(dStr);
+          if (!isNaN(parsed)) {
+            dIso = formatIso(parsed);
+          }
+        }
+        if (!dIso) return true;
+        if (dateFrom && dIso < dateFrom) return false;
+        if (dateTo && dIso > dateTo) return false;
+        return true;
+      });
+
+      if (!matchesDateRange) return false;
+    }
+
+    return true;
+  });
+
+  const statsEl = document.getElementById('reqFilterStats');
+  if (statsEl) {
+    statsEl.innerText = `Showing ${filtered.length} of ${reqs.length} requests`;
+  }
+
+  document.getElementById('reqBody').innerHTML = filtered.map(r => {
+    // REQ 3: User can delete only when NOT approved. Once approved, deletion is disabled.
+    const isApproved = (r.status || '').toLowerCase() === 'approved';
+
+    const cb = isApproved
+      ? `<td><input type="checkbox" class="reqCheckbox" data-id="${r.id}" disabled title="Approved requests cannot be deleted" style="cursor:not-allowed;opacity:0.35;"/></td>`
+      : `<td><input type="checkbox" class="reqCheckbox" data-id="${r.id}" onchange="updateSelectedCount()"/></td>`;
+
+    const managerCell = r.managerActionBy
+      ? `${r.managerStatus || '-'}<br><small>${r.managerActionBy}${r.managerActionTime ? ' | ' + r.managerActionTime : ''}</small>`
+      : `${r.managerStatus || '-'}${r.managerEmails ? `<br><small>${r.managerEmails}</small>` : ''}`;
+
+    const deleteBtn = isApproved
+      ? `<button class="btn btn-secondary btn-sm" disabled title="Approved requests cannot be deleted. Once approved deletion is disabled." style="margin-left:6px;opacity:0.45;cursor:not-allowed;">Delete</button>`
+      : `<button class="btn btn-warning btn-sm" onclick="deleteReq('${r.id}')" style="margin-left:6px;">Delete</button>`;
+
+    let actionCell;
+    if (isAdmin) {
+      if (r.status === 'Pending Admin' || r.status === 'Pending') {
+        actionCell = `
+          <button class="btn btn-success btn-sm" onclick="processReq('${r.id}','Approve')">Approve</button>
+          <button class="btn btn-danger btn-sm" onclick="processReq('${r.id}','Reject')">Reject</button>
+          ${deleteBtn}
+        `;
+      } else if (r.status === 'Pending Manager') {
+        actionCell = `
+          <span class="badge badge-pending">Awaiting Manager</span>
+          ${deleteBtn}
+        `;
+      } else {
+        actionCell = `
+          ${r.actionBy || '-'}
+          ${r.actionTime ? `<br><small>${r.actionTime}</small>` : ''}
+          ${deleteBtn}
+        `;
+      }
+    } else {
+      const actionText = r.actionBy ? `${r.actionBy}<br><small>${r.actionTime || ''}</small>` : '-';
+      actionCell = `
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span>${actionText}</span>
+          ${deleteBtn}
+        </div>
+      `;
+    }
+
+    const multi = (r.changeCount || 1) > 1;
+    const employeeCell = multi
+      ? `<b>${r.empName}</b><br><small>${r.empCode}</small>
+         <button class="btn btn-secondary" style="padding:2px 8px;font-size:11px;margin-top:4px;"
+           onclick="toggleReqDetail('${r.id}')">View ${r.changeCount} changes</button>`
+      : `${r.empName}<br><small style="color:#999;">${r.empCode}</small>`;
+
+    return `
+      <tr>
+        ${cb}
+        <td>${r.id}${multi ? `<br><small style="color:#667eea;"><b>${r.changeCount} changes</b></small>` : ''}</td>
+        <td>${r.timestamp}</td>
+        <td>${r.supervisor}</td>
+        <td>${employeeCell}</td>
+        <td><b>${r.bu || '-'}</b></td>
+        <td>${r.date}</td>
+        <td>${r.oldShift}</td>
+        <td>${r.newShift}</td>
+        <td style="max-width:200px;white-space:normal;">${multi ? (r.allReasons || '-') : (r.reason || '-')}</td>
+        <td>${managerCell}</td>
+        <td><span class="badge badge-${requestStatusBadgeClass(r.status)}">${r.status}</span></td>
+        <td>${actionCell}</td>
+      </tr>
+      ${multi ? `<tr id="reqDetail_${r.id}" style="display:none;background:#f8fafc;">${reqChangeRowsHtml(r)}</tr>` : ''}
+    `;
+  }).join('') || '<tr><td colspan="100" style="text-align:center;padding:20px;color:#999;">No requests found matching filters</td></tr>';
+
+  updateSelectedCount();
+  const master = document.getElementById('selectAllChk');
+  if (master) master.checked = false;
+}
+
+function clearReqFilters() {
+  const ids = ['reqSearch', 'reqStatus', 'reqBU', 'reqSupervisor', 'reqDateFrom', 'reqDateTo', 'reqShift'];
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      setFilterValues(el, []);
+      el.classList.remove('has-value');
+    }
+  });
+  renderReqTable();
+}
+
+function toggleSelectAll() {
+  const master = document.getElementById('selectAllChk');
+  document.querySelectorAll('.reqCheckbox:not(:disabled)').forEach(chk => {
+    chk.checked = master.checked;
+  });
+  updateSelectedCount();
+}
+
+function updateSelectedCount() {
+  const checked = document.querySelectorAll('.reqCheckbox:checked').length;
+  const countEl = document.getElementById('selectedCount');
+  const barEl = document.getElementById('bulkActionBar');
+  if (countEl) countEl.innerText = checked;
+  if (barEl) barEl.style.display = checked > 0 ? 'block' : 'none';
+
+  const master = document.getElementById('selectAllChk');
+  const selectable = document.querySelectorAll('.reqCheckbox:not(:disabled)');
+  if (master && selectable.length > 0) {
+    master.checked = checked === selectable.length;
+    master.indeterminate = checked > 0 && checked < selectable.length;
+  }
+}
+
+function clearSelections() {
+  document.querySelectorAll('.reqCheckbox').forEach(chk => chk.checked = false);
+  const master = document.getElementById('selectAllChk');
+  if (master) {
+    master.checked = false;
+    master.indeterminate = false;
+  }
+  updateSelectedCount();
+}
+
+function bulkAction(action) {
+  const all = Array.from(document.querySelectorAll('.reqCheckbox:checked')).map(chk => chk.dataset.id);
+  const pending = all.filter(id => {
+    const r = window._allReqs.find(x => x.id === id);
+    return r && (r.status === 'Pending Admin' || r.status === 'Pending');
+  });
+
+  if (pending.length === 0) {
+    toast('No Admin-pending requests selected', 'error');
+    return;
+  }
+
+  showConfirmationPopup({
+    title: action + ' Requests',
+    message: `${action} ${pending.length} selected request(s)?`,
+    confirmText: 'Yes, ' + action,
+    confirmClass: action === 'Approve' ? 'btn-success' : 'btn-danger',
+    onConfirm: function() {
+      document.getElementById('bulkActionBar').innerHTML = '<span>Processing...</span>';
+      beginMutation();
+      google.script.run
+        .withSuccessHandler(res => {
+          toast(res.message);
+          completeMutation(res);
+        })
+        .withFailureHandler(err => failMutation(err, true))
+        .processBulkRequests(pending, action);
+    }
+  });
+}
+
+function bulkDelete() {
+  const allIds = Array.from(document.querySelectorAll('.reqCheckbox:checked')).map(chk => chk.dataset.id);
+  if (allIds.length === 0) {
+    toast('No requests selected', 'error');
+    return;
+  }
+
+  // Filter out any approved requests as per Req 3
+  const ids = allIds.filter(id => {
+    const r = (window._allReqs || []).find(x => x.id === id);
+    return !r || (r.status || '').toLowerCase() !== 'approved';
+  });
+
+  if (ids.length === 0) {
+    toast('Selected request(s) are approved. Approved requests cannot be deleted.', 'error');
+    return;
+  }
+
+  showConfirmationPopup({
+    title: 'Delete Multiple Requests',
+    icon: 'delete',
+    message: `Are you sure you want to permanently delete ${ids.length} selected request(s)?`,
+    confirmText: 'Yes, Delete All',
+    confirmClass: 'btn-danger',
+    onConfirm: function() {
+      beginMutation();
+      google.script.run
+        .withSuccessHandler(res => {
+          toast(res.message);
+          completeMutation(res);
+        })
+        .withFailureHandler(err => failMutation(err, true))
+        .deleteBulkRequests(ids);
+    }
+  });
+}
+
+function processReq(id, action) {
+  const group = reqGroupById(id);
+  const count = group ? (group.changeCount || 1) : 1;
+  const label = count > 1 ? 'all ' + count + ' shift changes in this request' : 'this request';
+
+  showConfirmationPopup({
+    title: action + ' Request',
+    message: `${action} ${label}?`,
+    confirmText: 'Yes, ' + action,
+    confirmClass: action === 'Approve' ? 'btn-success' : 'btn-danger',
+    onConfirm: function() {
+      beginMutation();
+      google.script.run
+        .withSuccessHandler(res => {
+          if (res.success) {
+            toast(res.message);
+            completeMutation(res);
+          } else {
+            rejectMutation(res.message);
+          }
+        })
+        .withFailureHandler(err => failMutation(err, false))
+        .processRequest(id, action);
+    }
+  });
+}
+
+function deleteReq(id) {
+  const group = reqGroupById(id);
+  if (group && (group.status || '').toLowerCase() === 'approved') {
+    toast('Cannot delete an approved request. Deletion is disabled once approved.', 'error');
+    return;
+  }
+
+  const count = group ? (group.changeCount || 1) : 1;
+  const label = count > 1 ? 'this request and all ' + count + ' of its changes' : 'this request (' + id + ')';
+
+  showConfirmationPopup({
+    title: 'Delete Request',
+    icon: 'delete',
+    message: 'Are you sure you want to delete ' + label + ' permanently?',
+    confirmText: 'Yes, Delete',
+    confirmClass: 'btn-danger',
+    onConfirm: function() {
+      beginMutation();
+      google.script.run
+        .withSuccessHandler(res => {
+          if (res.success) {
+            toast(res.message);
+            completeMutation(res);
+          } else {
+            rejectMutation(res.message);
+          }
+        })
+        .withFailureHandler(err => failMutation(err, false))
+        .deleteRequest(id);
+    }
+  });
+}
+
+// ============ MANAGER APPROVALS ============
+function loadManagerApprovals(options) {
+  const idx = getNavIndexForAction('loadManagerApprovals');
+  const context = beginViewLoad('managerApprovals', idx, 'Loading Manager approvals...', options);
+
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!isCurrentViewLoad(context)) return;
+      rememberSyncState(res);
+      renderManagerApprovals(res, context.state);
+      finishViewLoad(context);
+    })
+    .withFailureHandler(err => failViewLoad(context, err))
+    .getManagerRequests({ limit: REQUEST_PAGE_SIZE, offset: 0 });
+}
+
+function loadMoreManagerApprovals() {
+  const offset = window._mgrOffset || 0;
+  const footer = document.getElementById('mgrFooter');
+  if (footer) footer.innerHTML = '<span style="color:#999;">Loading more...</span>';
+
+  google.script.run
+    .withSuccessHandler(res => {
+      if (activeView !== 'managerApprovals') return;
+      rememberSyncState(res);
+      window._managerRequests = (window._managerRequests || []).concat(res.requests);
+      window._mgrTotal = res.total;
+      window._mgrHasMore = res.hasMore;
+      window._mgrOffset = res.offset + res.requests.length;
+      renderManagerApprovalTable();
+      updateManagerFooter();
+    })
+    .withFailureHandler(err => {
+      toast((err && err.message) || 'Unable to load more', 'error');
+      updateManagerFooter();
+    })
+    .getManagerRequests({ limit: REQUEST_PAGE_SIZE, offset: offset });
+}
+
+function updateManagerFooter() {
+  const footer = document.getElementById('mgrFooter');
+  if (!footer) return;
+
+  const shown = (window._managerRequests || []).length;
+  const total = window._mgrTotal || shown;
+  const more = !!window._mgrHasMore;
+
+  footer.innerHTML =
+    '<span style="color:#64748b;font-size:12px;">Showing <b>' + shown + '</b> of <b>' + total + '</b> requests</span>' +
+    (more
+      ? '<button class="btn btn-secondary" style="margin-left:auto;" onclick="loadMoreManagerApprovals()">Load ' +
+        Math.min(REQUEST_PAGE_SIZE, Math.max(total - shown, 0)) + ' more</button>'
+      : '<span style="margin-left:auto;color:#64748b;font-size:12px;">All requests loaded</span>');
+}
+
+function renderManagerApprovals(res, savedState) {
+  const requests = (res && res.requests) ? res.requests : [];
+  const counts = (res && res.counts) ? res.counts : null;
+  window._managerRequests = requests;
+  const total = (res && typeof res.total === 'number') ? res.total : requests.length;
+  const pending = counts ? counts.pending : requests.filter(r => r.status === 'Pending Manager').length;
+  const approved = counts ? counts.approved : requests.filter(r => r.managerStatus === 'Approved').length;
+  const rejected = counts ? counts.rejected : requests.filter(r => r.managerStatus === 'Rejected').length;
+  const statuses = [...new Set(requests.map(r => r.status))].filter(Boolean).sort();
+  const bus = [...new Set(requests.map(r => r.bu))].filter(Boolean).sort();
+  const supervisors = [...new Set(requests.map(r => r.supervisor))].filter(Boolean).sort();
+
+  const html = `
+    <div class="stats-row">
+      <div class="stat-card stat-total"><h3>${total}</h3><p>Assigned</p></div>
+      <div class="stat-card stat-pending"><h3>${pending}</h3><p>Pending Manager</p></div>
+      <div class="stat-card stat-approved"><h3>${approved}</h3><p>Manager Approved</p></div>
+      <div class="stat-card stat-rejected"><h3>${rejected}</h3><p>Manager Rejected</p></div>
+    </div>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
+        <h2 style="margin:0;">Manager Approvals <span style="color:#999;font-size:14px;">(showing ${requests.length} of ${total})</span></h2>
+      </div>
+      <p style="font-size:12px;color:#666;margin-bottom:12px;">
+        Approving sends the request to the configured Admin approvers for final approval.
+      </p>
+
+      <!-- FILTERS FOR MANAGER APPROVALS -->
+      <div class="excel-filter-card">
+        <div class="excel-filter-header">
+          <span id="mgrFilterStats" class="excel-filter-stats"></span>
+        </div>
+        <div class="excel-filter-row">
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Agent:</span>
+            <input type="text" id="managerSearch" class="excel-filter-control" placeholder="Search employee / supervisor" oninput="renderManagerApprovalTable()" style="width:160px;"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Date From:</span>
+            <input type="date" id="managerDateFrom" class="excel-filter-control" onchange="renderManagerApprovalTable()"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">To:</span>
+            <input type="date" id="managerDateTo" class="excel-filter-control" onchange="renderManagerApprovalTable()"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">BU:</span>
+            <select id="managerBU" class="excel-filter-control" onchange="renderManagerApprovalTable()" data-multi-filter="true">
+              <option value="">All BUs (${bus.length})</option>
+              ${bus.map(b => `<option value="${b}">${b}</option>`).join('')}
+            </select>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Supervisor:</span>
+            <select id="managerSupervisor" class="excel-filter-control" onchange="renderManagerApprovalTable()" data-multi-filter="true">
+              <option value="">All Supervisors (${supervisors.length})</option>
+              ${supervisors.map(s => `<option value="${s}">${s}</option>`).join('')}
+            </select>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Status:</span>
+            <select id="managerStatus" class="excel-filter-control" onchange="renderManagerApprovalTable()" data-multi-filter="true">
+              <option value="">All Status</option>
+              ${statuses.map(status => `<option value="${status}">${status}</option>`).join('')}
+            </select>
+          </div>
+          <button type="button" class="btn-excel-clear" onclick="clearManagerFilters()">&#x2715; Clear</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>Request ID</th><th>Time</th><th>Requested By</th><th>Employee</th><th>BU</th>
+            <th>Date</th><th>Old Shift</th><th>New Shift</th><th>Reason</th>
+            <th>Status</th><th>Action</th>
+          </tr></thead>
+          <tbody id="managerApprovalBody"></tbody>
+        </table>
+      </div>
+      <div id="mgrFooter" style="display:flex;align-items:center;gap:12px;padding:10px 4px;"></div>
+    </div>
+  `;
+
+  document.getElementById('content').innerHTML = html;
+  window._mgrTotal = total;
+  window._mgrHasMore = !!(res && res.hasMore);
+  window._mgrOffset = requests.length;
+  restoreViewFields(savedState);
+  renderManagerApprovalTable();
+  updateManagerFooter();
+  restoreViewAfterRender(savedState);
+}
+
+function managerRequestById(id) {
+  return (window._managerRequests || []).find(r => r.id === id);
+}
+
+function toggleManagerDetail(id) {
+  const row = document.getElementById('mgrDetail_' + id);
+  if (!row) return;
+  row.style.display = row.style.display === 'none' || !row.style.display ? 'table-row' : 'none';
+}
+
+function renderManagerApprovalTable() {
+  const searchEl = document.getElementById('managerSearch');
+  const statusEl = document.getElementById('managerStatus');
+  const buEl = document.getElementById('managerBU');
+  const supEl = document.getElementById('managerSupervisor');
+  const fromEl = document.getElementById('managerDateFrom');
+  const toEl = document.getElementById('managerDateTo');
+
+  const q = searchEl ? searchEl.value.toLowerCase().trim() : '';
+  const statuses = filterValues(statusEl);
+  const bus = filterValues(buEl);
+  const supervisors = filterValues(supEl);
+  const dateFrom = fromEl ? fromEl.value : '';
+  const dateTo = toEl ? toEl.value : '';
+
+  [searchEl, statusEl, buEl, supEl, fromEl, toEl].forEach(el => {
+    if (el) el.classList.toggle('has-value', filterHasValue(el));
+  });
+
+  const requests = window._managerRequests || [];
+
+  const filtered = requests.filter(r => {
+    if (q) {
+      const matchName = (r.empName || '').toLowerCase().includes(q);
+      const matchSup = (r.supervisor || '').toLowerCase().includes(q);
+      const matchCode = (r.empCode || '').toString().toLowerCase().includes(q);
+      const matchId = (r.id || '').toLowerCase().includes(q);
+      const matchInChanges = (r.changes || []).some(c =>
+        (c.empName || '').toLowerCase().includes(q) ||
+        (c.empCode || '').toString().toLowerCase().includes(q)
+      );
+      if (!matchName && !matchSup && !matchCode && !matchId && !matchInChanges) return false;
+    }
+
+    if (statuses.length && !statuses.includes(r.status)) return false;
+    if (bus.length && !bus.some(value => (r.bu || '').includes(value) || (r.changes || []).some(c => (c.bu || '').includes(value)))) return false;
+    if (supervisors.length && !supervisors.includes(r.supervisor || '')) return false;
+
+    if (dateFrom || dateTo) {
+      let reqDates = [];
+      if (r.dates && r.dates.length) reqDates = r.dates;
+      else if (r.changes && r.changes.length) reqDates = r.changes.map(c => c.date);
+      else if (r.date) reqDates = [r.date];
+
+      const matchesDate = reqDates.some(dStr => {
+        if (!dStr) return false;
+        let dIso = '';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(dStr)) dIso = dStr;
+        else {
+          const matched = allDates.find(ad => ad.display === dStr || ad.iso === dStr);
+          if (matched) dIso = matched.iso;
+          else {
+            const p = new Date(dStr);
+            if (!isNaN(p)) dIso = formatIso(p);
+          }
+        }
+        if (!dIso) return true;
+        if (dateFrom && dIso < dateFrom) return false;
+        if (dateTo && dIso > dateTo) return false;
+        return true;
+      });
+      if (!matchesDate) return false;
+    }
+
+    return true;
+  });
+
+  const statsEl = document.getElementById('mgrFilterStats');
+  if (statsEl) {
+    statsEl.innerText = `Showing ${filtered.length} of ${requests.length} requests`;
+  }
+
+  document.getElementById('managerApprovalBody').innerHTML = filtered.map(r => {
+    const multi = (r.changeCount || 1) > 1;
+
+    let actionHtml = '-';
+    if (r.status === 'Pending Manager') {
+      actionHtml = `
+        <button class="btn btn-success" onclick="processManagerReq('${r.id}','Approve')">
+          ${multi ? 'Approve All ' + r.changeCount : 'Approve'}
+        </button>
+        <button class="btn btn-danger" onclick="processManagerReq('${r.id}','Reject')">
+          ${multi ? 'Reject All ' + r.changeCount : 'Reject'}
+        </button>
+      `;
+    } else if (r.managerActionBy) {
+      actionHtml = `${r.managerActionBy}<br><small>${r.managerActionTime || ''}</small>`;
+    } else if (r.managerStatus) {
+      actionHtml = r.managerStatus;
+    }
+
+    const employeeCell = multi
+      ? `<b>${r.empName}</b><br><small>${r.empCode}</small>
+         <button class="btn btn-secondary" style="padding:2px 8px;font-size:11px;margin-top:4px;"
+           onclick="toggleManagerDetail('${r.id}')">View ${r.changeCount} changes</button>`
+      : `${r.empName}<br><small>${r.empCode}</small>`;
+
+    const detailRows = (r.changes || []).map(c => `
+      <tr>
+        <td>${c.empCode || '-'}</td>
+        <td>${c.empName || '-'}</td>
+        <td>${c.bu || '-'}</td>
+        <td>${c.date || '-'}</td>
+        <td>${c.oldShift || '-'}</td>
+        <td>${c.newShift || '-'}</td>
+        <td style="max-width:220px;white-space:normal;">${c.reason || '-'}</td>
+      </tr>
+    `).join('');
+
+    return `
+      <tr>
+        <td>${r.id}${multi ? `<br><small style="color:#667eea;"><b>${r.changeCount} changes</b></small>` : ''}</td>
+        <td>${r.timestamp}</td>
+        <td>${r.supervisor}</td>
+        <td>${employeeCell}</td>
+        <td><b>${r.bu || '-'}</b></td>
+        <td>${r.date}</td>
+        <td>${r.oldShift}</td>
+        <td>${r.newShift}</td>
+        <td style="max-width:200px;white-space:normal;">${r.reason || '-'}</td>
+        <td><span class="badge badge-${requestStatusBadgeClass(r.status)}">${r.status}</span></td>
+        <td>${actionHtml}</td>
+      </tr>
+      ${multi ? `
+        <tr id="mgrDetail_${r.id}" style="display:none;background:#f8fafc;">
+          <td colspan="100" style="padding:0;border:none;">
+            <div class="table-wrap" style="margin:8px 0;max-height:280px;">
+              <table>
+                <thead><tr>
+                  <th>Emp Code</th><th>Name</th><th>BU</th><th>Date</th>
+                  <th>Old Shift</th><th>New Shift</th><th>Reason</th>
+                </tr></thead>
+                <tbody>${detailRows}</tbody>
+              </table>
+            </div>
+          </td>
+        </tr>
+      ` : ''}
+    `;
+  }).join('') || '<tr><td colspan="100" style="text-align:center;padding:20px;color:#999;">No requests matching filter</td></tr>';
+}
+
+function clearManagerFilters() {
+  ['managerSearch', 'managerStatus', 'managerBU', 'managerSupervisor', 'managerDateFrom', 'managerDateTo'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      setFilterValues(el, []);
+      el.classList.remove('has-value');
+    }
+  });
+  renderManagerApprovalTable();
+}
+
+function processManagerReq(id, action) {
+  const req = managerRequestById(id);
+  const count = req ? (req.changeCount || 1) : 1;
+  const label = count > 1 ? 'all ' + count + ' shift changes in this request' : 'this request';
+
+  showConfirmationPopup({
+    title: action + ' Request',
+    message: `${action} ${label}?`,
+    confirmText: 'Yes, ' + action,
+    confirmClass: action === 'Approve' ? 'btn-success' : 'btn-danger',
+    onConfirm: function() {
+      beginMutation();
+      google.script.run
+        .withSuccessHandler(res => {
+          if (res.success) {
+            toast(res.message);
+            if (res.emailWarning) toast(res.emailWarning, 'error');
+            completeMutation(res);
+          } else {
+            rejectMutation(res.message);
+          }
+        })
+        .withFailureHandler(err => failMutation(err, false))
+        .processManagerRequest(id, action);
+    }
+  });
+}
+
+// ============ SUPERVISOR TAB ============
+function loadSupervisorRoster(options) {
+  const idx = getNavIndexForAction('loadSupervisorRoster');
+  const context = beginViewLoad('supervisorRoster', idx, 'Loading Supervisor roster...', options);
+
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!isCurrentViewLoad(context)) return;
+      rememberSyncState(res);
+      renderSupervisorRoster(res, context.state);
+      finishViewLoad(context);
+    })
+    .withFailureHandler(err => failViewLoad(context, err))
+    .getSupervisorRoster();
+}
+
+function renderSupervisorRoster(res, savedState) {
+  window._supervisorRoster = res;
+  const columns = res.columns || [];
+  const rows = res.rows || [];
+  const warnings = res.warnings || [];
+  const rangeLabel = res.rangeLabel || 'columns A to M';
+
+  const warningsHtml = warnings.length
+    ? `<div class="warning-box" style="margin-bottom:12px;"><b>Note:</b><ul style="margin-left:20px;">${warnings.map(w => `<li>${w}</li>`).join('')}</ul></div>`
+    : '';
+
+  const html = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
+        <h2 style="margin:0;">Supervisor Roaster <span style="color:#999;font-size:14px;">(${columns.length} supervisors | ${rows.length} days)</span></h2>
+      </div>
+      <p style="font-size:12px;color:#666;margin-bottom:10px;">
+        Read from the Supervisor sheet, ${rangeLabel}. Showing the whole of ${res.monthLabel || 'the current month'}
+        (1st to month end), view only.
+      </p>
+      ${warningsHtml}
+
+      <!-- FILTERS FOR SUPERVISOR ROSTER -->
+      <div class="excel-filter-card">
+        <div class="excel-filter-header">
+          <span id="supFilterStats" class="excel-filter-stats"></span>
+        </div>
+        <div class="excel-filter-row">
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Supervisor:</span>
+            <select id="supFilterName" class="excel-filter-control" onchange="renderSupervisorTable()" data-multi-filter="true">
+              <option value="">All Supervisors (${columns.length})</option>
+              ${columns.map(c => `<option value="${c.name}">${c.name}</option>`).join('')}
+            </select>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Date From:</span>
+            <input type="date" id="supDateFrom" class="excel-filter-control" onchange="renderSupervisorTable()"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">To:</span>
+            <input type="date" id="supDateTo" class="excel-filter-control" onchange="renderSupervisorTable()"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Shift:</span>
+            <select id="supFilterShift" class="excel-filter-control" onchange="renderSupervisorTable()" data-multi-filter="true">
+              <option value="">Any Shift</option>
+              ${SHIFT_OPTIONS.map(s => `<option value="${s}">${s}</option>`).join('')}
+            </select>
+          </div>
+          <button type="button" class="btn-excel-clear" onclick="clearSupervisorFilters()">&#x2715; Clear</button>
+        </div>
+      </div>
+
+      <div id="supTableWrap" class="table-wrap" style="max-height:70vh;"></div>
+    </div>
+  `;
+
+  document.getElementById('content').innerHTML = html;
+  restoreViewFields(savedState);
+  renderSupervisorTable();
+  restoreViewAfterRender(savedState);
+}
+
+function renderSupervisorTable() {
+  const res = window._supervisorRoster;
+  if (!res) return;
+
+  const nameEl = document.getElementById('supFilterName');
+  const fromEl = document.getElementById('supDateFrom');
+  const toEl = document.getElementById('supDateTo');
+  const shiftEl = document.getElementById('supFilterShift');
+
+  const supNames = filterValues(nameEl);
+  const dateFrom = fromEl ? fromEl.value : '';
+  const dateTo = toEl ? toEl.value : '';
+  const shiftFilters = filterValues(shiftEl);
+
+  [nameEl, fromEl, toEl, shiftEl].forEach(el => {
+    if (el) el.classList.toggle('has-value', filterHasValue(el));
+  });
+
+  let columns = res.columns || [];
+  let rows = res.rows || [];
+
+  let visibleColIndices = columns.map((c, i) => i);
+  if (supNames.length) {
+    visibleColIndices = visibleColIndices.filter(i => supNames.includes(columns[i].name));
+  }
+
+  const filteredRows = rows.filter(row => {
+    const rowIso = row.iso || '';
+    if (dateFrom && rowIso && rowIso < dateFrom) return false;
+    if (dateTo && rowIso && rowIso > dateTo) return false;
+
+    if (shiftFilters.length) {
+      const hasShift = visibleColIndices.some(colIdx => shiftFilters.some(value => (row.values[colIdx] || '').toLowerCase() === value.toLowerCase()));
+      if (!hasShift) return false;
+    }
+    return true;
+  });
+
+  const statsEl = document.getElementById('supFilterStats');
+  if (statsEl) {
+    statsEl.innerText = `Showing ${filteredRows.length} of ${rows.length} days | ${visibleColIndices.length} of ${columns.length} supervisors`;
+  }
+
+  const tableWrap = document.getElementById('supTableWrap');
+  if (!tableWrap) return;
+
+  if (columns.length === 0 || rows.length === 0) {
+    tableWrap.innerHTML = '<p style="text-align:center;color:#999;padding:24px;">No Supervisor shift data found.</p>';
+    return;
+  }
+
+  tableWrap.innerHTML = `
+    <table id="supervisorTable">
+      <thead>
+        <tr>
+          <th>Date</th>
+          ${visibleColIndices.map(i => `<th>${columns[i].name}</th>`).join('')}
+        </tr>
+      </thead>
+      <tbody>
+        ${filteredRows.map(row => `
+          <tr>
+            <td><b>${row.dateDisplay}</b><br><small style="color:#999;">${row.day || ''}</small></td>
+            ${visibleColIndices.map(i => {
+              const v = row.values[i];
+              return `<td>${v ? shiftCellHtml(v) : '<span class="shift-cell shift-empty">-</span>'}</td>`;
+            }).join('')}
+          </tr>
+        `).join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function clearSupervisorFilters() {
+  ['supFilterName', 'supDateFrom', 'supDateTo', 'supFilterShift'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      setFilterValues(el, []);
+      el.classList.remove('has-value');
+    }
+  });
+  renderSupervisorTable();
+}
+
+// ============ NEXT DAY ROSTER ============
+function loadNextDayRoster(options) {
+  const idx = currentUser.role === 'Admin' ? 2 : 1;
+  const context = beginViewLoad('roster', idx, 'Loading roster...', options);
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!isCurrentViewLoad(context)) return;
+      rememberSyncState(res);
+      renderNextDayRoster(res, context.state);
+      finishViewLoad(context);
+    })
+    .withFailureHandler(err => failViewLoad(context, err))
+    .getNextDayRoster();
+}
+
+function renderNextDayRoster(res, savedState) {
+  window._roster = res;
+  const isAgent = currentUser.role === 'Agent';
+  const sections = [...new Set(res.agents.map(a => a.section))].filter(Boolean).sort();
+  const shifts = SHIFT_OPTIONS;
+
+  const warningsHtml = res.warnings.length > 0 ? `
+    <div class="no-print" style="background:#fff3cd;padding:8px 12px;border-radius:6px;color:#856404;margin-bottom:10px;border-left:4px solid #ffc107;font-size:12px;">
+      <b>Warnings:</b>
+      <ul style="margin-left:20px;margin-top:3px;">${res.warnings.map(w => `<li>${w}</li>`).join('')}</ul>
+    </div>` : '';
+
+  const html = `
+    <div class="roster-page">
+      <div class="no-print" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:16px;">${isAgent ? 'My Next Day Roster' : 'Next Day Roaster'}</h2>
+        ${isAgent ? '' : `
+          <div>
+            <button class="btn btn-primary" onclick="copyRosterToClipboard()">Copy</button>
+            <button class="btn btn-primary" onclick="exportRosterCSV()">Export CSV</button>
+          </div>
+        `}
+      </div>
+      <div class="roster-header-bar">
+        <span><b>Tomorrow:</b> ${res.tomorrowDisplay}</span>
+        <span style="margin-left:30px;"><b>Day After:</b> ${res.dayAfterDisplay}</span>
+      </div>
+      ${warningsHtml}
+
+      ${isAgent ? `
+        <div style="display:none;">
+          <input type="text" id="rosterSearch" value=""/>
+          <select id="rosterBU"><option value=""></option></select>
+          <select id="rosterShiftTomorrow"><option value=""></option></select>
+          <select id="rosterShiftDayAfter"><option value=""></option></select>
+          <input type="checkbox" id="showSupervisors"/>
+        </div>
+      ` : `
+        <!-- FILTERS FOR NEXT DAY ROSTER -->
+        <div class="no-print excel-filter-card">
+          <div class="excel-filter-header">
+            <span id="rosterFilterStats" class="excel-filter-stats"></span>
+          </div>
+          <div class="excel-filter-row">
+            <div class="excel-filter-group">
+              <span class="excel-filter-label">Agent:</span>
+              <input type="text" id="rosterSearch" class="excel-filter-control" placeholder="Search name / code" oninput="renderRosterContent()" style="width:160px;"/>
+            </div>
+            <div class="excel-filter-group">
+              <span class="excel-filter-label">BU:</span>
+              <select id="rosterBU" class="excel-filter-control" onchange="renderRosterContent()" data-multi-filter="true">
+                <option value="">All Sections (${sections.length})</option>
+                ${sections.map(s => `<option value="${s}">${s}</option>`).join('')}
+              </select>
+            </div>
+            <div class="excel-filter-group">
+              <span class="excel-filter-label">Tomorrow Shift:</span>
+              <select id="rosterShiftTomorrow" class="excel-filter-control" onchange="renderRosterContent()" data-multi-filter="true">
+                <option value="">All Shifts</option>
+                ${shifts.map(s => `<option value="${s}">${s}</option>`).join('')}
+              </select>
+            </div>
+            <div class="excel-filter-group">
+              <span class="excel-filter-label">Day After Shift:</span>
+              <select id="rosterShiftDayAfter" class="excel-filter-control" onchange="renderRosterContent()" data-multi-filter="true">
+                <option value="">All Shifts</option>
+                ${shifts.map(s => `<option value="${s}">${s}</option>`).join('')}
+              </select>
+            </div>
+            <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;">
+              <input type="checkbox" id="showSupervisors" checked onchange="renderRosterContent()"/> Show Supervisors
+            </label>
+            <button type="button" class="btn-excel-clear" onclick="clearRosterFilters()">&#x2715; Clear</button>
+          </div>
+        </div>
+      `}
+      <div id="rosterContent"></div>
+    </div>`;
+
+  document.getElementById('content').innerHTML = html;
+  restoreViewFields(savedState);
+  renderRosterContent();
+  restoreViewAfterRender(savedState);
+}
+
+function renderRosterContent() {
+  const res = window._roster;
+  const searchEl = document.getElementById('rosterSearch');
+  const buEl = document.getElementById('rosterBU');
+  const tmrwEl = document.getElementById('rosterShiftTomorrow');
+  const dayAftEl = document.getElementById('rosterShiftDayAfter');
+  const showSupEl = document.getElementById('showSupervisors');
+
+  const q = searchEl ? searchEl.value.toLowerCase().trim() : '';
+  const sectionsFilter = filterValues(buEl);
+  const shiftsTomorrow = filterValues(tmrwEl);
+  const shiftsDayAfter = filterValues(dayAftEl);
+  const showSup = showSupEl ? showSupEl.checked : true;
+
+  [searchEl, buEl, tmrwEl, dayAftEl].forEach(el => {
+    if (el) el.classList.toggle('has-value', filterHasValue(el));
+  });
+
+  const filtered = res.agents.filter(a => {
+    if (q && !((a.name || '').toLowerCase().includes(q) || (a.empCode || '').toString().toLowerCase().includes(q))) {
+      return false;
+    }
+    if (sectionsFilter.length && !sectionsFilter.includes(a.section)) return false;
+    if (shiftsTomorrow.length && !shiftsTomorrow.some(value => (a.tomorrow || '').toLowerCase() === value.toLowerCase())) return false;
+    if (shiftsDayAfter.length && !shiftsDayAfter.some(value => (a.dayAfter || '').toLowerCase() === value.toLowerCase())) return false;
+    return true;
+  });
+
+  const statsEl = document.getElementById('rosterFilterStats');
+  if (statsEl) {
+    statsEl.innerText = `Showing ${filtered.length} of ${res.agents.length} agents`;
+  }
+
+  const grouped = {};
+  filtered.forEach(a => {
+    if (!grouped[a.section]) grouped[a.section] = [];
+    grouped[a.section].push(a);
+  });
+
+  const preferredOrder = ['Trading', 'EPC', 'Unimact', 'NAB & OOMS', 'Payment', 'Zettown', 'T&E', 'Recon'];
+  const sorted = preferredOrder
+    .filter(s => grouped[s])
+    .concat(Object.keys(grouped).filter(s => !preferredOrder.includes(s)));
+
+  let html = '<div class="roster-grid">';
+
+  if (sorted.length === 0) {
+    html += '<div style="padding:20px;text-align:center;color:#999;grid-column:1/-1;">No agents found matching filter.</div>';
+  } else {
+    sorted.forEach(section => {
+      grouped[section].sort((a, b) => (a.empCode || '').toString().localeCompare((b.empCode || '').toString()));
+      html += `
+        <div class="roster-block">
+          <div class="roster-block-header">${section} (${grouped[section].length})</div>
+          <table class="roster-table">
+            <thead><tr><th>Code</th><th>Name</th><th>${res.tomorrowDisplay}</th><th>${res.dayAfterDisplay}</th></tr></thead>
+            <tbody>
+              ${grouped[section].map(a => `
+                <tr>
+                  <td>${a.empCode}</td>
+                  <td>${a.name}</td>
+                  <td>${shiftCellHtml(a.tomorrow)}</td>
+                  <td>${shiftCellHtml(a.dayAfter)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    });
+
+    if (showSup && res.supervisors && res.supervisors.length > 0) {
+      html += `
+        <div class="roster-block supervisor-block">
+          <div class="roster-block-header supervisor-header"> Supervisors</div>
+          <table class="roster-table">
+            <thead><tr><th colspan="2">Name</th><th>${res.tomorrowDisplay}</th><th>${res.dayAfterDisplay}</th></tr></thead>
+            <tbody>
+              ${res.supervisors.map(s => `
+                <tr>
+                  <td colspan="2"><b>${s.name}</b></td>
+                  <td>${shiftCellHtml(s.tomorrow)}</td>
+                  <td>${shiftCellHtml(s.dayAfter)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    }
+  }
+
+  html += '</div>';
+  document.getElementById('rosterContent').innerHTML = html;
+}
+
+function clearRosterFilters() {
+  ['rosterSearch', 'rosterBU', 'rosterShiftTomorrow', 'rosterShiftDayAfter'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      setFilterValues(el, []);
+      el.classList.remove('has-value');
+    }
+  });
+  renderRosterContent();
+}
+
+function getShiftClass(shift) {
+  const value = (shift || '').toString().trim();
+  if (!value) return 'shift-empty';
+
+  // Remove spaces, hyphens and underscores so variants such as
+  // "Weekly OFF", "Weekly-Off" and "Weekly WO" are all recognised.
+  const key = value.toLowerCase().replace(/[\s_-]+/g, '');
+
+  if (key === 'weeklyoff' || key === 'weeklywo' || key === 'weekoff') {
+    return 'shift-weekly-off';
+  }
+  if (key === 'leave') return 'shift-leave';
+  if (key === 'wo') return 'shift-wo';
+  return 'shift-normal';
+}
+
+function shiftCellHtml(shift) {
+  const s = (shift || '').toString().trim();
+  if (!s) return '<span class="shift-cell shift-empty">-</span>';
+  return `<span class="shift-cell ${getShiftClass(s)}">${s}</span>`;
+}
+
+function copyRosterToClipboard() {
+  const res = window._roster;
+  const q = (document.getElementById('rosterSearch').value || '').toLowerCase();
+  const sectionFilters = filterValues(document.getElementById('rosterBU'));
+  const showSup = document.getElementById('showSupervisors').checked;
+
+  const filtered = res.agents.filter(a =>
+    (!q || (a.name || '').toLowerCase().includes(q) || (a.empCode || '').toString().toLowerCase().includes(q)) &&
+    (!sectionFilters.length || sectionFilters.includes(a.section))
+  );
+
+  const grouped = {};
+  filtered.forEach(a => {
+    if (!grouped[a.section]) grouped[a.section] = [];
+    grouped[a.section].push(a);
+  });
+
+  const preferredOrder = ['Trading', 'EPC', 'Unimact', 'NAB & OOMS', 'Payment', 'Zettown', 'T&E', 'Recon'];
+  const sorted = preferredOrder
+    .filter(s => grouped[s])
+    .concat(Object.keys(grouped).filter(s => !preferredOrder.includes(s)));
+
+  let text = `Next Day Roaster\nTomorrow: ${res.tomorrowDisplay}   |   Day After: ${res.dayAfterDisplay}\n\n`;
+
+  sorted.forEach(section => {
+    text += `=== ${section} ===\nEmp Code\tName\t${res.tomorrowDisplay}\t${res.dayAfterDisplay}\n`;
+    grouped[section].forEach(a => {
+      text += `${a.empCode}\t${a.name}\t${a.tomorrow}\t${a.dayAfter}\n`;
+    });
+    text += '\n';
+  });
+
+  if (showSup && res.supervisors && res.supervisors.length > 0) {
+    text += `=== SUPERVISORS ===\nName\t${res.tomorrowDisplay}\t${res.dayAfterDisplay}\n`;
+    res.supervisors.forEach(s => {
+      text += `${s.name}\t${s.tomorrow}\t${s.dayAfter}\n`;
+    });
+  }
+
+  navigator.clipboard.writeText(text)
+    .then(() => toast('Copied'))
+    .catch(() => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      toast('Copied');
+    });
+}
+
+function exportRosterCSV() {
+  const res = window._roster;
+  const q = (document.getElementById('rosterSearch').value || '').toLowerCase();
+  const sectionFilters = filterValues(document.getElementById('rosterBU'));
+  const showSup = document.getElementById('showSupervisors').checked;
+
+  const filtered = res.agents.filter(a =>
+    (!q || (a.name || '').toLowerCase().includes(q) || (a.empCode || '').toString().toLowerCase().includes(q)) &&
+    (!sectionFilters.length || sectionFilters.includes(a.section))
+  );
+
+  let csv = `Section,Emp Code,Name,Supervisor,${res.tomorrowDisplay},${res.dayAfterDisplay}\n`;
+  filtered.forEach(a => {
+    csv += `"${a.section}","${a.empCode}","${a.name}","${a.supervisor}","${a.tomorrow}","${a.dayAfter}"\n`;
+  });
+
+  if (showSup && res.supervisors && res.supervisors.length > 0) {
+    res.supervisors.forEach(s => {
+      csv += `"Supervisor","","${s.name}","","${s.tomorrow}","${s.dayAfter}"\n`;
+    });
+  }
+
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'NextDayRoaster_' + new Date().toISOString().slice(0, 10) + '.csv';
+  a.click();
+  URL.revokeObjectURL(url);
+  toast('Downloaded');
+}
+
+// ============ UPLOAD ROASTER (SUPERVISOR) ============
+function loadUploadRoster(options) {
+  const context = beginViewLoad('uploadRoster', 2, 'Loading upload page...', options);
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!isCurrentViewLoad(context)) return;
+      renderUploadRoster(res, context.state);
+      finishViewLoad(context);
+    })
+    .withFailureHandler(err => failViewLoad(context, err))
+    .getAgentsForUpload();
+}
+
+function uploadScopeBUList_(userObj) {
+  userObj = userObj || {};
+  const roles = userObj.roles && userObj.roles.length ? userObj.roles : [userObj.role];
+  if (roles.indexOf('Admin') > -1) return ['ALL'];
+  const list = [];
+  const push = function (arr) {
+    (arr || []).forEach(function (v) {
+      if (v && list.indexOf(v) === -1) list.push(v);
+    });
+  };
+  push(userObj.supervisorBuGroups);
+  push(userObj.managerBuGroups);
+  if (list.length === 0) push(userObj.buGroups);
+  return list;
+}
+
+function renderUploadRoster(data, savedState) {
+  // Warm the Excel reader in the background while the supervisor picks a file.
+  ensureXlsxLibrary(function () {}, function () {});
+  window._uploadAgents = data.agents;
+  window._uploadDates = data.dates;
+  window._uploadTodayIso = data.todayIso;
+  window._uploadScopeBUs = uploadScopeBUList_(data.user);
+  window._uploadUser = data.user;
+
+  const scopeCount = (data.agents || []).length;
+  const scopeBU = window._uploadScopeBUs.join(', ') || 'blank';
+  const scopeNote = scopeCount === 0
+    ? ' <span style="color:#dc3545;">(your BU Groups: ' + scopeBU +
+      ' - no active @ALL employee matches. Ask an Admin to check the Users sheet BU Groups against @ALL column E.)</span>'
+    : ' <span style="color:#64748b;">(BU: ' + scopeBU + ')</span>';
+
+  const html = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
+        <h2 style="margin:0;">Upload Roaster</h2>
+      </div>
+
+      <div class="upload-step">
+        <h4>Instructions</h4>
+        <p style="font-size:12px;color:#666;">
+          | Upload Excel file (.xlsx, .xls, .csv) containing agent roasters<br>
+          | Tool will auto-detect Emp Code, Name, and date columns<br>
+          |  Only <b>tomorrow onwards</b> will be accepted<br>
+          | Only your BU's agents will be included
+        </p>
+        <p style="font-size:12px;margin-top:8px;color:#334155;">
+          <b>Agents available to you: ${scopeCount}</b>${scopeNote}
+        </p>
+      </div>
+
+      <div class="upload-box" onclick="document.getElementById('rosterFile').click()">
+        <input type="file" id="rosterFile" accept=".xlsx,.xls,.csv" onchange="handleFileUpload(event)"/>
+        <div style="font-size:40px;"></div>
+        <p style="margin-top:8px;font-weight:600;">Click here to select Excel file</p>
+        <p style="font-size:11px;color:#999;">.xlsx, .xls, or .csv</p>
+      </div>
+
+      <div id="uploadPreview"></div>
+
+      <div style="margin-top:25px;">
+        <h3 style="font-size:15px;margin-bottom:10px;">My Recent Uploads</h3>
+        <div id="myBatchesList"><div class="loader">Loading...</div></div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('content').innerHTML = html;
+  restoreViewFields(savedState);
+  restoreViewAfterRender(savedState);
+  loadMyBatches();
+}
+
+function loadMyBatches() {
+  google.script.run
+    .withSuccessHandler(res => renderMyBatches(res.batches))
+    .withFailureHandler(err => toast(err.message, 'error'))
+    .getUploadBatches();
+}
+
+function renderMyBatches(batches) {
+  window._myBatches = batches || [];
+  const listEl = document.getElementById('myBatchesList');
+  if (!listEl) return;
+
+  if (batches.length === 0) {
+    listEl.innerHTML = '<p style="color:#999;font-size:13px;">No uploads yet.</p>';
+    return;
+  }
+
+  listEl.innerHTML = `
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap;">
+      <span style="font-size:11px;font-weight:600;color:#475569;text-transform:uppercase;">Filter:</span>
+      <select id="myBatchStatus" class="excel-filter-control" style="height:28px;font-size:11px;" onchange="filterMyBatches()" data-multi-filter="true">
+        <option value="">All Statuses</option>
+        <option value="pending">Has Pending</option>
+        <option value="approved">Approved</option>
+        <option value="rejected">Rejected</option>
+      </select>
+      <input type="text" id="myBatchDate" class="excel-filter-control" placeholder="Search time / date" style="height:28px;font-size:11px;width:150px;" oninput="filterMyBatches()"/>
+    </div>
+    <div class="table-wrap" style="max-height:300px;">
+      <table>
+        <thead><tr><th>Time</th><th>Total</th><th>Pending</th><th>Approved</th><th>Rejected</th><th>Status</th><th>Admin Remarks</th></tr></thead>
+        <tbody id="myBatchesBody">
+          ${batches.map(b => `
+            <tr>
+              <td>${b.uploadTime}</td>
+              <td>${b.total}</td>
+              <td>${b.pending}</td>
+              <td>${b.approved}</td>
+              <td>${b.rejected}</td>
+              <td><span class="badge badge-${b.overallStatus.toLowerCase() === 'partial' ? 'pending' : b.overallStatus.toLowerCase()}">${b.overallStatus}</span></td>
+              <td class="my-batch-remarks" title="${escapeAttr_(b.rejectionRemarksText || '')}">${escapeAttr_(b.rejectionRemarksText || '-')}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+  mountMultiSelectFilters(listEl);
+}
+
+function filterMyBatches() {
+  const statusEl = document.getElementById('myBatchStatus');
+  const searchEl = document.getElementById('myBatchDate');
+  const bodyEl = document.getElementById('myBatchesBody');
+  if (!bodyEl) return;
+
+  const statuses = filterValues(statusEl);
+  const q = searchEl ? searchEl.value.toLowerCase().trim() : '';
+  const batches = window._myBatches || [];
+
+  const filtered = batches.filter(b => {
+    if (q && !(b.uploadTime || '').toLowerCase().includes(q) &&
+      !(b.rejectionRemarksText || '').toLowerCase().includes(q)) return false;
+    if (statuses.length && !statuses.some(status =>
+      (status === 'pending' && b.pending > 0) ||
+      (status === 'approved' && b.overallStatus.toLowerCase() === 'approved') ||
+      (status === 'rejected' && b.overallStatus.toLowerCase() === 'rejected')
+    )) return false;
+    return true;
+  });
+
+  bodyEl.innerHTML = filtered.map(b => `
+    <tr>
+      <td>${b.uploadTime}</td>
+      <td>${b.total}</td>
+      <td>${b.pending}</td>
+      <td>${b.approved}</td>
+      <td>${b.rejected}</td>
+      <td><span class="badge badge-${b.overallStatus.toLowerCase() === 'partial' ? 'pending' : b.overallStatus.toLowerCase()}">${b.overallStatus}</span></td>
+      <td class="my-batch-remarks" title="${escapeAttr_(b.rejectionRemarksText || '')}">${escapeAttr_(b.rejectionRemarksText || '-')}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="7" style="text-align:center;padding:12px;color:#999;">No batches match filter</td></tr>';
+}
+
+// The Excel reader is a large third-party library. Loading it on page open made
+// every page start slow, so it is fetched only when an Upload Roaster page is
+// opened, and the upload waits for it if a file is picked first.
+const XLSX_CDN_URL = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+let xlsxLoadState = 'idle';
+let xlsxWaiters = [];
+
+function ensureXlsxLibrary(onReady, onError) {
+  if (window.XLSX) { onReady(); return; }
+
+  if (onReady) xlsxWaiters.push(onReady);
+  if (onError) xlsxWaiters.push({ fail: onError });
+
+  if (xlsxLoadState === 'loading') return;
+  if (xlsxLoadState === 'failed') {
+    finishXlsxWaiters(true);
+    return;
+  }
+
+  xlsxLoadState = 'loading';
+  const script = document.createElement('script');
+  script.src = XLSX_CDN_URL;
+  script.async = true;
+  script.onload = function () {
+    xlsxLoadState = 'ready';
+    finishXlsxWaiters(false);
+  };
+  script.onerror = function () {
+    xlsxLoadState = 'failed';
+    finishXlsxWaiters(true);
+  };
+  document.head.appendChild(script);
+}
+
+function finishXlsxWaiters(failed) {
+  const waiters = xlsxWaiters;
+  xlsxWaiters = [];
+  waiters.forEach(function (waiter) {
+    if (waiter && waiter.fail) {
+      if (failed) waiter.fail();
+    } else if (!failed && typeof waiter === 'function') {
+      waiter();
+    }
+  });
+}
+
+function handleFileUpload(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  if (!window.XLSX) {
+    document.getElementById('uploadPreview').innerHTML = '<div class="loader">Preparing the Excel reader...</div>';
+    ensureXlsxLibrary(function () { readRosterFile(file); }, function () {
+      document.getElementById('uploadPreview').innerHTML =
+        '<div class="warning-box">Could not load the Excel reader. Check your internet connection and try again.</div>';
+    });
+    return;
+  }
+
+  readRosterFile(file);
+}
+
+function readRosterFile(file) {
+  document.getElementById('uploadPreview').innerHTML = '<div class="loader"> Analyzing file...</div>';
+  const reader = new FileReader();
+
+  reader.onload = function(e) {
+    try {
+      const data = new Uint8Array(e.target.result);
+      // Keep Excel dates as raw serial values so browser locale parsing cannot
+      // swap DD-MM and MM-DD on the way into the roster preview.
+      const workbook = XLSX.read(data, { type: 'array', cellDates: false });
+      const sheetName = workbook.SheetNames[0];
+      const sheet = workbook.Sheets[sheetName];
+      const rows = XLSX.utils.sheet_to_json(sheet, {
+        header: 1,
+        defval: '',
+        raw: true
+      });
+      processUploadedData(rows);
+    } catch (err) {
+      document.getElementById('uploadPreview').innerHTML = `<div class="warning-box"> Error reading file: ${err.message}</div>`;
+    }
+  };
+
+  reader.readAsArrayBuffer(file);
+}
+
+function processUploadedData(rows) {
+  const agents = window._uploadAgents || [];
+  const validDates = window._uploadDates || [];
+  const todayIso = window._uploadTodayIso || formatIso(new Date());
+  const uploadUser = window._uploadUser || (typeof currentUser !== 'undefined' ? currentUser : null);
+  const isAdmin = uploadUser && (uploadUser.role === 'Admin' || (Array.isArray(uploadUser.roles) && uploadUser.roles.includes('Admin')));
+
+  if (!rows || rows.length === 0) {
+    document.getElementById('uploadPreview').innerHTML = '<div class="warning-box">The uploaded file is empty.</div>';
+    return;
+  }
+
+  const norm = str => (str || '')
+    .toString()
+    .toLowerCase()
+    .replace(/[\s_\-.]+/g, '')
+    .trim();
+
+  function isEmpCodeHeader(cell) {
+    const n = norm(cell);
+    return (
+      n === 'empcode' ||
+      n === 'employeecode' ||
+      n === 'empid' ||
+      n === 'employeeid' ||
+      n === 'code' ||
+      n === 'empno' ||
+      n === 'employeeno' ||
+      n === 'employeenumber' ||
+      n === 'staffid' ||
+      n === 'staffcode' ||
+      n === 'agentid' ||
+      n === 'agentcode' ||
+      n === 'ecode' ||
+      n === 'id'
+    );
+  }
+
+  function isNameHeader(cell) {
+    const n = norm(cell);
+    return (
+      n === 'name' ||
+      n === 'employeename' ||
+      n === 'agentname' ||
+      n === 'empname' ||
+      n === 'employee' ||
+      n === 'agent' ||
+      n === 'fullname' ||
+      n === 'employeefullname' ||
+      n === 'nameofemployee' ||
+      n === 'staffname' ||
+      n === 'resourcename'
+    );
+  }
+
+  function isTabularDateHeader(cell) {
+    const n = norm(cell);
+    return n === 'date' || n === 'dates' || n === 'rosterdate' || n === 'shiftdate' || n === 'day';
+  }
+
+  function isTabularShiftHeader(cell) {
+    const n = norm(cell);
+    return n === 'shift' || n === 'newshift' || n === 'roster' || n === 'shifttiming' || n === 'timing' || n === 'schedule';
+  }
+
+  // Infer the date order from unambiguous dates in the same row/column. An
+  // Excel date serial is parsed separately and needs no order inference. If
+  // the file only contains ambiguous text dates, use day-first (dd-MM-yyyy),
+  // which is the normal roster format for this deployment in India.
+  function inferUploadDateOrder(values) {
+    let dayFirst = 0;
+    let monthFirst = 0;
+    (values || []).forEach(value => {
+      if (value === null || value === undefined || value instanceof Date) return;
+      const text = value.toString().trim().replace(/\s+\d{1,2}:\d{2}(?::\d{2})?.*$/, '');
+      const match = text.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})$/);
+      if (!match) return;
+      const first = Number(match[1]);
+      const second = Number(match[2]);
+      if (first > 12 && second <= 12) dayFirst++;
+      else if (second > 12 && first <= 12) monthFirst++;
+    });
+    if (monthFirst > dayFirst) return 'mdy';
+    return 'dmy';
+  }
+
+  // Find header row dynamically across first 25 rows
+  let headerRowIdx = -1;
+  let empCodeCol = -1;
+  let nameCol = -1;
+  let tabularDateCol = -1;
+  let tabularShiftCol = -1;
+  let bestScore = -1;
+
+  for (let i = 0; i < Math.min(rows.length, 25); i++) {
+    const row = rows[i];
+    if (!row || !Array.isArray(row)) continue;
+
+    let rowEmpCodeCol = -1;
+    let rowNameCol = -1;
+    let rowTabDateCol = -1;
+    let rowTabShiftCol = -1;
+    let rowDateHeaderCount = 0;
+
+    for (let j = 0; j < row.length; j++) {
+      const cell = (row[j] || '').toString().trim();
+      if (!cell) continue;
+
+      if (rowEmpCodeCol === -1 && isEmpCodeHeader(cell)) {
+        rowEmpCodeCol = j;
+      } else if (rowNameCol === -1 && isNameHeader(cell)) {
+        rowNameCol = j;
+      } else if (rowTabDateCol === -1 && isTabularDateHeader(cell)) {
+        rowTabDateCol = j;
+      } else if (rowTabShiftCol === -1 && isTabularShiftHeader(cell)) {
+        rowTabShiftCol = j;
+      } else {
+        const p = parseAnyDate(cell);
+        if (p) rowDateHeaderCount++;
+      }
+    }
+
+    let score = 0;
+    if (rowEmpCodeCol > -1) score += 6;
+    if (rowNameCol > -1) score += 5;
+    if (rowDateHeaderCount >= 1) score += (rowDateHeaderCount * 3);
+    if (rowTabDateCol > -1 && rowTabShiftCol > -1) score += 10;
+
+    if (score > bestScore && score >= 5) {
+      bestScore = score;
+      headerRowIdx = i;
+      empCodeCol = rowEmpCodeCol;
+      nameCol = rowNameCol;
+      tabularDateCol = rowTabDateCol;
+      tabularShiftCol = rowTabShiftCol;
+    }
+  }
+
+  if (headerRowIdx === -1) {
+    document.getElementById('uploadPreview').innerHTML =
+      '<div class="warning-box">Could not detect header row. Please ensure your file has columns for <b>Emp Code</b> (or <b>Employee Name</b>) and either date columns (e.g., "25-10-2026") or Date and Shift columns.</div>';
+    return;
+  }
+
+  const headers = rows[headerRowIdx];
+  const headerDateOrder = inferUploadDateOrder(headers);
+
+  // Re-verify columns on the chosen header row
+  for (let j = 0; j < headers.length; j++) {
+    const cell = (headers[j] || '').toString().trim();
+    if (!cell) continue;
+    if (empCodeCol === -1 && isEmpCodeHeader(cell)) empCodeCol = j;
+    if (nameCol === -1 && isNameHeader(cell)) nameCol = j;
+    if (tabularDateCol === -1 && isTabularDateHeader(cell)) tabularDateCol = j;
+    if (tabularShiftCol === -1 && isTabularShiftHeader(cell)) tabularShiftCol = j;
+  }
+
+  // Detect Date Columns (Matrix / Pivot layout)
+  const dateCols = [];
+  for (let j = 0; j < headers.length; j++) {
+    if (j === empCodeCol || j === nameCol) continue;
+    const cellVal = headers[j];
+    const parsed = parseAnyDate(cellVal, headerDateOrder);
+    if (parsed) {
+      const iso = formatIso(parsed);
+      dateCols.push({
+        colIdx: j,
+        iso: iso,
+        display: formatUploadDateHeader_(iso)
+      });
+    }
+  }
+
+  const isTabular = dateCols.length === 0 && tabularDateCol > -1 && tabularShiftCol > -1;
+  const tabularDateOrder = isTabular
+    ? inferUploadDateOrder(rows.slice(headerRowIdx + 1).map(row => row && row[tabularDateCol]))
+    : headerDateOrder;
+
+  if (dateCols.length === 0 && !isTabular) {
+    document.getElementById('uploadPreview').innerHTML =
+      '<div class="warning-box">No date columns detected. Please ensure your file has date headers (e.g., "25-10-2026", "25/10/2026", "25-Oct-26") or a Date column.</div>';
+    return;
+  }
+
+  const normalizeIdentity = str => (str || '')
+    .toString()
+    .toLowerCase()
+    .replace(/[\s_\-.]+/g, '')
+    .trim();
+
+  const empCodeMap = {};
+  const nameMap = {};
+  agents.forEach(a => {
+    const codeKey = normalizeIdentity(a.empCode);
+    if (codeKey) empCodeMap[codeKey] = a;
+    const nameKey = normalizeIdentity(a.name);
+    if (nameKey) nameMap[nameKey] = a;
+  });
+
+  const dateColSet = {};
+  dateCols.forEach(dc => { dateColSet[dc.colIdx] = true; });
+
+  function findByNameExact_(value) {
+    const key = normalizeIdentity(value);
+    if (!key || key.length < 3) return null;
+    return nameMap[key] || null;
+  }
+
+  function findByNamePartial_(value) {
+    const key = normalizeIdentity(value);
+    if (!key || key.length < 4) return null;
+    const found = agents.filter(a => {
+      const agentKey = normalizeIdentity(a.name);
+      if (!agentKey) return false;
+      return agentKey.indexOf(key) > -1 || key.indexOf(agentKey) > -1;
+    });
+    return found.length === 1 ? found[0] : null;
+  }
+
+  function resolveRowAgent_(row) {
+    const codeVal = empCodeCol > -1 ? (row[empCodeCol] || '').toString().trim() : '';
+    const nameValue = nameCol > -1 ? (row[nameCol] || '').toString().trim() : '';
+
+    let hit = codeVal ? (empCodeMap[normalizeIdentity(codeVal)] || null) : null;
+    if (!hit) hit = findByNameExact_(codeVal);
+    if (!hit) hit = findByNameExact_(nameValue);
+    if (!hit && nameValue) hit = empCodeMap[normalizeIdentity(nameValue)] || null;
+    if (!hit) hit = findByNamePartial_(nameValue);
+    if (!hit) hit = findByNamePartial_(codeVal);
+
+    if (!hit) {
+      for (let c = 0; c < row.length; c++) {
+        if (c === empCodeCol || c === nameCol || dateColSet[c] || c === tabularDateCol || c === tabularShiftCol) continue;
+        const text = (row[c] || '').toString().trim();
+        if (!text) continue;
+        const candidate = empCodeMap[normalizeIdentity(text)] || findByNameExact_(text);
+        if (candidate) {
+          hit = candidate;
+          break;
+        }
+      }
+    }
+
+    return { agent: hit, codeVal: codeVal, nameValue: nameValue };
+  }
+
+  const validDateSet = new Set(validDates.map(d => d.iso));
+  const changes = [];
+  const skippedAgents = new Set();
+  const skippedPastDates = new Set();
+  const newDatesToCreate = new Set();
+  const matchedAgents = new Set();
+
+  for (let r = headerRowIdx + 1; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || row.every(c => !c && c !== 0)) continue;
+
+    const resolved = resolveRowAgent_(row);
+    const empCodeVal = resolved.codeVal;
+    const nameVal = resolved.nameValue;
+    const matched = resolved.agent;
+
+    if (!matched) {
+      if (!empCodeVal && !nameVal) continue;
+      skippedAgents.add(empCodeVal || nameVal);
+      continue;
+    }
+
+    matchedAgents.add(matched.empCode);
+
+    if (isTabular) {
+      const dateVal = row[tabularDateCol];
+      const parsed = parseAnyDate(dateVal, tabularDateOrder);
+      if (!parsed) continue;
+      const iso = formatIso(parsed);
+      const shift = (row[tabularShiftCol] || '').toString().trim();
+      if (!shift || shift === '-' || shift.toUpperCase() === 'NA') continue;
+
+      if (!isAdmin && iso <= todayIso) {
+        skippedPastDates.add(iso);
+        continue;
+      }
+
+      if (validDateSet.size > 0 && !validDateSet.has(iso)) {
+        newDatesToCreate.add(iso);
+      }
+
+      changes.push({
+        empCode: matched.empCode,
+        empName: matched.name,
+        bu: matched.bu,
+        date: iso,
+        dateDisplay: formatUploadDateHeader_(iso),
+        newShift: shift
+      });
+    } else {
+      dateCols.forEach(dc => {
+        const shift = (row[dc.colIdx] || '').toString().trim();
+        if (!shift || shift === '-' || shift.toUpperCase() === 'NA') return;
+
+        if (!isAdmin && dc.iso <= todayIso) {
+          skippedPastDates.add(dc.iso);
+          return;
+        }
+
+        if (validDateSet.size > 0 && !validDateSet.has(dc.iso)) {
+          newDatesToCreate.add(dc.iso);
+        }
+
+        changes.push({
+          empCode: matched.empCode,
+          empName: matched.name,
+          bu: matched.bu,
+          date: dc.iso,
+          dateDisplay: dc.display,
+          newShift: shift
+        });
+      });
+    }
+  }
+
+  uploadParsedData = { changes: changes };
+
+  let warningsHtml = '';
+  if (agents.length === 0) {
+    warningsHtml += `<li><b>No agents are loaded for your account.</b> Your BU Groups (${(window._uploadScopeBUs || []).join(', ') || 'blank'}) match no active employee in @ALL column E (BU). Ask an Admin to fix the Users sheet BU Groups.</li>`;
+  }
+  if (skippedAgents.size > 0) {
+    const skippedList = [...skippedAgents];
+    warningsHtml += `<li>${skippedList.length} value(s) in your file were not found in your loaded agent list: ${skippedList.slice(0, 10).join(', ')}${skippedList.length > 10 ? ' ...' : ''}</li>`;
+    warningsHtml += `<li>Columns read from your file - Emp Code: <b>${empCodeCol > -1 ? ((headers[empCodeCol] || '').toString() || '(blank header)') : 'NOT FOUND'}</b>, Name: <b>${nameCol > -1 ? ((headers[nameCol] || '').toString() || '(blank header)') : 'NOT FOUND'}</b>.</li>`;
+  }
+  if (skippedPastDates.size > 0) {
+    warningsHtml += `<li>${skippedPastDates.size} past/today date(s) skipped (only tomorrow onwards is accepted).</li>`;
+  }
+  if (newDatesToCreate.size > 0) {
+    warningsHtml += `<li>${newDatesToCreate.size} date(s) are new and will be added to the roster upon Admin approval (${[...newDatesToCreate].sort().map(formatUploadDateHeader_).join(', ')}).</li>`;
+  }
+
+  // The preview is shown as a pivot: one row per unique agent and one column
+  // per date, exactly like the Admin "Batch Details" view.
+  const previewDates = [];
+  const previewDateSeen = {};
+  const previewAgents = [];
+  const previewAgentIndex = {};
+  const previewGrid = {};
+
+  changes.forEach(c => {
+    const agentKey = (c.empCode || c.empName || '').toString();
+    if (!Object.prototype.hasOwnProperty.call(previewAgentIndex, agentKey)) {
+      previewAgentIndex[agentKey] = previewAgents.length;
+      previewAgents.push({ key: agentKey, empCode: c.empCode, empName: c.empName, bu: c.bu });
+      previewGrid[agentKey] = {};
+    }
+    previewGrid[agentKey][c.date] = c.newShift;
+    if (!previewDateSeen[c.date]) {
+      previewDateSeen[c.date] = true;
+      previewDates.push(c.date);
+    }
+  });
+  previewDates.sort((a, b) => a.localeCompare(b));
+
+  const PREVIEW_MAX_AGENTS = 300;
+
+  document.getElementById('uploadPreview').innerHTML = `
+    <div style="margin-top:15px;">
+      <h3 style="font-size:15px;margin-bottom:10px;">Preview</h3>
+      <p style="font-size:12px;color:#64748b;margin-bottom:8px;">Agent list loaded for you: <b>${agents.length}</b> (BU: ${(window._uploadScopeBUs || []).join(', ') || 'none'})</p>
+      <div class="preview-summary">
+        <div class="summary-card"><h3>${matchedAgents.size}</h3><p>Agents Matched</p></div>
+        <div class="summary-card"><h3>${changes.length}</h3><p>Shifts Ready</p></div>
+        <div class="summary-card"><h3>${skippedAgents.size}</h3><p>Agents Skipped</p></div>
+        <div class="summary-card"><h3>${skippedPastDates.size}</h3><p>Dates Skipped</p></div>
+      </div>
+
+      ${warningsHtml ? `<div class="warning-box"><b>Warnings / Notes:</b><ul style="margin-left:20px;">${warningsHtml}</ul></div>` : ''}
+
+      ${changes.length > 0 ? `
+        <p style="font-size:12px;color:#64748b;margin-bottom:8px;">
+          One row per agent, one column per date. ${previewAgents.length} agent(s), ${previewDates.length} date(s). Scroll sideways for more dates.
+        </p>
+        <div class="table-wrap" style="max-height:360px;">
+          <table class="batch-pivot-table" id="uploadPivotTable">
+            <thead>
+              <tr>
+                <th>Emp Code</th>
+                <th>Name</th>
+                <th>BU</th>
+                ${previewDates.map(d => `<th class="batch-date-header">${formatUploadDateHeader_(d)}</th>`).join('')}
+              </tr>
+            </thead>
+            <tbody>
+              ${previewAgents.slice(0, PREVIEW_MAX_AGENTS).map(a => `
+                <tr>
+                  <td>${a.empCode || '-'}</td>
+                  <td>${a.empName || '-'}</td>
+                  <td>${a.bu || '-'}</td>
+                  ${previewDates.map(d => {
+                    const shift = previewGrid[a.key] ? previewGrid[a.key][d] : '';
+                    return `<td class="batch-date-cell">${shift ? `<div class="batch-shift-wrap">${shiftCellHtml(shift)}</div>` : '<span class="batch-empty-cell">-</span>'}</td>`;
+                  }).join('')}
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+          ${previewAgents.length > PREVIEW_MAX_AGENTS ? `<p style="padding:8px;color:#999;font-size:12px;">Showing first ${PREVIEW_MAX_AGENTS} of ${previewAgents.length} agents</p>` : ''}
+        </div>
+
+        <div style="margin-top:15px;text-align:right;">
+          <button class="btn btn-secondary" onclick="document.getElementById('uploadPreview').innerHTML='';document.getElementById('rosterFile').value='';">Cancel</button>
+          <button class="btn btn-primary" onclick="submitUpload()">Submit ${changes.length} Changes for Approval</button>
+        </div>
+      ` : '<p style="color:#dc3545;text-align:center;padding:15px;">No valid changes to submit.</p>'}
+    </div>
+  `;
+}
+
+function formatUploadDateHeader_(isoDate) {
+  const match = (isoDate || '').toString().trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return (isoDate || '').toString();
+
+  const months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+  ];
+
+  return match[3] + '-' + months[Number(match[2]) - 1];
+}
+
+function parseAnyDate(val, preferredOrder) {
+  if (val === null || val === undefined || val === '') return null;
+
+  function makeDate(year, month, day) {
+    if (year < 100) year = (year < 70 ? 2000 : 1900) + year;
+    if (year < 2020 || year > 2050) return null;
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const date = new Date(year, month - 1, day, 12, 0, 0);
+    return date.getFullYear() === year && date.getMonth() + 1 === month && date.getDate() === day
+      ? date
+      : null;
+  }
+
+  // Date cells are read as raw Excel serial numbers. Convert the whole-day
+  // portion in UTC, then create a local-noon date to avoid timezone day shifts.
+  function fromExcelSerial(serial) {
+    if (!Number.isFinite(serial) || serial < 35000 || serial > 65000) return null;
+    const utc = new Date(Date.UTC(1899, 11, 30) + Math.floor(serial) * 86400000);
+    return makeDate(utc.getUTCFullYear(), utc.getUTCMonth() + 1, utc.getUTCDate());
+  }
+
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return null;
+    return makeDate(val.getFullYear(), val.getMonth() + 1, val.getDate());
+  }
+
+  if (typeof val === 'number') return fromExcelSerial(val);
+
+  let text = val.toString().trim();
+  if (!text) return null;
+
+  // A serial can sometimes arrive as text (including a fractional time part).
+  if (/^\d{5}(?:\.\d+)?$/.test(text)) {
+    const serialDate = fromExcelSerial(Number(text));
+    if (serialDate) return serialDate;
+  }
+
+  // Remove a displayed time while preserving ISO timestamps for the native
+  // parser below.
+  text = text.replace(/\s+\d{1,2}:\d{2}(?::\d{2})?.*$/, '').trim();
+
+  const monthNames = {
+    jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3,
+    apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7,
+    aug: 8, august: 8, sep: 9, sept: 9, september: 9,
+    oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12
+  };
+
+  // ISO dates are unambiguous.
+  let match = text.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/);
+  if (match) return makeDate(Number(match[1]), Number(match[2]), Number(match[3]));
+
+  // Text dates with month names are also unambiguous.
+  match = text.match(/^(\d{1,2})[-\/\s\.]([A-Za-z]+)[-\/\s\.](\d{2,4})$/);
+  if (match) {
+    const month = monthNames[match[2].toLowerCase()];
+    if (month) return makeDate(Number(match[3]), month, Number(match[1]));
+  }
+  match = text.match(/^([A-Za-z]+)[-\/\s\.](\d{1,2})(?:,[-\/\s\.]*|[-\/\s\.]+)(\d{2,4})$/);
+  if (match) {
+    const month = monthNames[match[1].toLowerCase()];
+    if (month) return makeDate(Number(match[3]), month, Number(match[2]));
+  }
+  match = text.match(/^(\d{1,2})[-\/\s\.]([A-Za-z]+)$/);
+  if (match) {
+    const month = monthNames[match[2].toLowerCase()];
+    if (month) return makeDate(new Date().getFullYear(), month, Number(match[1]));
+  }
+
+  // Numeric dates honor explicit evidence first (e.g. 31-10 means DMY,
+  // 10-31 means MDY), then the detected order for the sheet, then DMY.
+  // Never pass a numeric date string to new Date(), whose MDY/DMY behavior
+  // varies by browser and locale.
+  match = text.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})$/);
+  if (match) {
+    const first = Number(match[1]);
+    const second = Number(match[2]);
+    const year = Number(match[3]);
+    let day;
+    let month;
+    if (first > 12 && second <= 12) {
+      day = first;
+      month = second;
+    } else if (second > 12 && first <= 12) {
+      month = first;
+      day = second;
+    } else if (preferredOrder === 'mdy') {
+      month = first;
+      day = second;
+    } else {
+      day = first;
+      month = second;
+    }
+    return makeDate(year, month, day);
+  }
+
+  // Final fallback for written formats such as "November 1, 2026" only.
+  // Numeric dates above never reach the browser-dependent parser.
+  const native = new Date(text);
+  if (!isNaN(native) && native.getFullYear() >= 2020 && native.getFullYear() <= 2050) {
+    return makeDate(native.getFullYear(), native.getMonth() + 1, native.getDate());
+  }
+  return null;
+}
+
+function formatIso(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function submitUpload() {
+  if (!uploadParsedData || uploadParsedData.changes.length === 0) {
+    toast('Nothing to submit', 'error');
+    return;
+  }
+
+  const uniqueAgentsCount = new Set(uploadParsedData.changes.map(c => c.empCode)).size;
+  const uniqueDatesCount = new Set(uploadParsedData.changes.map(c => c.date)).size;
+
+  showConfirmationPopup({
+    title: 'Confirm Roster Upload',
+    message: 'Are you sure you want to upload this roster for Admin approval?',
+    details: [
+      { label: 'Total Changes', value: `${uploadParsedData.changes.length} shift change(s)`, highlight: true },
+      { label: 'Agents Affected', value: `${uniqueAgentsCount} agent(s)` },
+      { label: 'Dates Affected', value: `${uniqueDatesCount} date(s)` }
+    ],
+    confirmText: 'Confirm & Upload',
+    onConfirm: function() {
+      const preview = document.getElementById('uploadPreview');
+      const previousPreviewHtml = preview ? preview.innerHTML : '';
+      if (preview) preview.innerHTML = '<div class="loader">Submitting roster upload...</div>';
+
+      beginMutation();
+      google.script.run
+        .withSuccessHandler(res => {
+          if (res.success) {
+            uploadParsedData = null;
+            const fileInput = document.getElementById('rosterFile');
+            if (fileInput) fileInput.value = '';
+            completeMutation(res);
+            showSuccessPopup({
+              title: 'Submission Successful!',
+              message: 'Your roster upload has been submitted successfully for Admin approval.',
+              details: [
+                { label: 'Batch ID', value: res.batchId },
+                { label: 'Total Changes', value: `${res.count} shift change(s)` },
+                { label: 'Status', value: res.message || 'Batch pending approval' },
+                ...(res.emailWarning ? [{ label: 'Email Note', value: res.emailWarning }] : [])
+              ]
+            });
+          } else {
+            if (preview) preview.innerHTML = previousPreviewHtml;
+            rejectMutation(res.message);
+          }
+        })
+        .withFailureHandler(err => {
+          if (preview) preview.innerHTML = previousPreviewHtml;
+          failMutation(err, false);
+        })
+        .submitRosterUpload(uploadParsedData);
+    }
+  });
+}
+
+// ============ ADMIN: UPLOAD APPROVALS ============
+function loadUploadApprovals(options) {
+  const context = beginViewLoad('uploadApprovals', 3, 'Loading upload batches...', options);
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!isCurrentViewLoad(context)) return;
+      rememberSyncState(res);
+      renderUploadApprovals(res.batches, context.state);
+      finishViewLoad(context);
+    })
+    .withFailureHandler(err => failViewLoad(context, err))
+    .getUploadBatches();
+}
+
+function renderUploadApprovals(batches, savedState) {
+  window._batches = batches;
+  const pending = batches.filter(b => b.pending > 0).length;
+  const supervisors = [...new Set(batches.map(b => b.supervisor))].filter(Boolean).sort();
+
+  const html = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
+        <h2 style="margin:0;">Upload Roaster ${pending > 0 ? `<span class="badge badge-pending">${pending} pending</span>` : ''}</h2>
+      </div>
+
+      <!-- FILTERS FOR UPLOAD BATCHES -->
+      <div class="excel-filter-card">
+        <div class="excel-filter-header">
+          <span id="batchFilterStats" class="excel-filter-stats"></span>
+        </div>
+        <div class="excel-filter-row">
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Supervisor:</span>
+            <select id="batchSupervisor" class="excel-filter-control" onchange="renderBatchesList()" data-multi-filter="true">
+              <option value="">All Supervisors (${supervisors.length})</option>
+              ${supervisors.map(s => `<option value="${s}">${s}</option>`).join('')}
+            </select>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Search / Date:</span>
+            <input type="text" id="batchSearch" class="excel-filter-control" placeholder="Search batch / time" oninput="renderBatchesList()" style="width:160px;"/>
+          </div>
+          <div class="excel-filter-group">
+            <span class="excel-filter-label">Status:</span>
+            <select id="batchStatus" class="excel-filter-control" onchange="renderBatchesList()" data-multi-filter="true">
+              <option value="">All Batches</option>
+              <option value="pending">Has Pending</option>
+              <option value="approved">Fully Approved</option>
+              <option value="rejected">Fully Rejected</option>
+            </select>
+          </div>
+          <button type="button" class="btn-excel-clear" onclick="clearBatchFilters()">&#x2715; Clear</button>
+        </div>
+      </div>
+
+      <div id="batchesList"></div>
+    </div>
+  `;
+
+  document.getElementById('content').innerHTML = html;
+  restoreViewFields(savedState);
+  renderBatchesList();
+  restoreViewAfterRender(savedState);
+}
+
+// ============ REJECT UPLOAD REQUEST (REMARKS ARE COMPULSORY) ============
+// The Reject buttons never reject straight away: they open a dialog where the Admin
+// must write the reason. The confirm button stays disabled until remarks are typed,
+// and the same remarks are emailed to the person who uploaded the roster.
+const REJECT_REMARKS_MAX_LENGTH = 1000;
+let rejectUploadTarget = null;
+
+function readRejectRemarks_() {
+  const box = document.getElementById('rejectRemarks');
+  return box ? box.value.trim() : '';
+}
+
+function updateRejectRemarksState() {
+  const remarks = readRejectRemarks_();
+  const btn = document.getElementById('rejectConfirmBtn');
+  const hint = document.getElementById('rejectRemarksHint');
+  const count = document.getElementById('rejectRemarksCount');
+
+  if (btn) btn.disabled = remarks.length === 0;
+  if (count) count.innerText = remarks.length + '/' + REJECT_REMARKS_MAX_LENGTH;
+  if (hint) {
+    hint.innerText = remarks.length === 0
+      ? 'Remarks are compulsory. Reject stays disabled until a reason is written.'
+      : 'These remarks will be emailed to the uploader with a greeting.';
+    hint.classList.toggle('is-ok', remarks.length > 0);
+  }
+}
+
+function openRejectUploadModal(batchId, rowIndex) {
+  const batch = (window._batches || []).find(b => b.batchId === batchId) || {};
+  const isSingleRow = typeof rowIndex === 'number';
+  rejectUploadTarget = { batchId: batchId, rowIndex: isSingleRow ? rowIndex : null };
+
+  const rowsToReject = isSingleRow ? 1 : (batch.pending || 0);
+  const uploader = batch.supervisor || '-';
+
+  document.getElementById('modalWrap').innerHTML = `
+    <div class="modal" id="rejectUploadModal">
+      <div class="modal-box reject-modal-box">
+        <h3>Reject Upload Request</h3>
+        <p>
+          <b>Batch:</b> ${escapeAttr_(batchId)}<br>
+          <b>Uploaded By:</b> ${escapeAttr_(uploader)}<br>
+          <b>Uploaded On:</b> ${escapeAttr_(batch.uploadTime || '-')}<br>
+          <b>Rows to reject:</b> ${rowsToReject}
+        </p>
+        <label for="rejectRemarks">Rejection remarks <span style="color:#B91C1C;">*</span></label>
+        <textarea id="rejectRemarks" rows="5" maxlength="${REJECT_REMARKS_MAX_LENGTH}"
+          placeholder="Write the reason for rejecting this upload request. The uploader receives this text by email."
+          oninput="updateRejectRemarksState()"></textarea>
+        <div class="reject-remarks-meta">
+          <span id="rejectRemarksHint" class="reject-remarks-hint">Remarks are compulsory. Reject stays disabled until a reason is written.</span>
+          <span id="rejectRemarksCount" class="reject-remarks-count">0/${REJECT_REMARKS_MAX_LENGTH}</span>
+        </div>
+        <p class="reject-email-note">
+          An email with these remarks and a greeting is sent to ${escapeAttr_(uploader)} as soon as the rejection is saved.
+        </p>
+        <div class="modal-actions">
+          <button class="btn btn-secondary" onclick="closeRejectUploadModal()">Cancel</button>
+          <button class="btn btn-danger" id="rejectConfirmBtn" disabled onclick="submitRejectUpload()">
+            Reject &amp; Send Email
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const box = document.getElementById('rejectRemarks');
+  if (box) box.focus();
+  updateRejectRemarksState();
+}
+
+function closeRejectUploadModal() {
+  rejectUploadTarget = null;
+  document.getElementById('modalWrap').innerHTML = '';
+  checkForAppUpdates(true);
+  schedulePendingRefresh();
+}
+
+function submitRejectUpload() {
+  const remarks = readRejectRemarks_();
+  if (!remarks) {
+    toast('Rejection remarks are compulsory. Please write the reason before rejecting.', 'error');
+    return;
+  }
+
+  const target = rejectUploadTarget || {};
+  const btn = document.getElementById('rejectConfirmBtn');
+  if (btn) btn.disabled = true;
+
+  const onSuccess = res => {
+    if (!res || !res.success) {
+      if (btn) btn.disabled = false;
+      rejectMutation((res && res.message) || 'Rejection failed');
+      return;
+    }
+    rejectUploadTarget = null;
+    document.getElementById('modalWrap').innerHTML = '';
+    toast(res.message);
+    if (res.emailWarning) toast(res.emailWarning, 'error');
+    completeMutation(res);
+  };
+  const onFailure = err => {
+    if (btn) btn.disabled = false;
+    failMutation(err, true);
+  };
+
+  beginMutation();
+  if (target.rowIndex) {
+    google.script.run
+      .withSuccessHandler(onSuccess)
+      .withFailureHandler(onFailure)
+      .processUploadRow(target.rowIndex, 'Reject', remarks);
+  } else {
+    google.script.run
+      .withSuccessHandler(onSuccess)
+      .withFailureHandler(onFailure)
+      .processUploadBatch(target.batchId, 'Reject', remarks);
+  }
+}
+
+function renderBatchesList() {
+  const supEl = document.getElementById('batchSupervisor');
+  const searchEl = document.getElementById('batchSearch');
+  const statusEl = document.getElementById('batchStatus');
+
+  const supervisors = filterValues(supEl);
+  const q = searchEl ? searchEl.value.toLowerCase().trim() : '';
+  const statuses = filterValues(statusEl);
+
+  [supEl, searchEl, statusEl].forEach(el => {
+    if (el) el.classList.toggle('has-value', filterHasValue(el));
+  });
+
+  const batches = window._batches || [];
+
+  const filtered = batches.filter(b => {
+    if (supervisors.length && !supervisors.includes(b.supervisor)) return false;
+    if (q && !(b.supervisor || '').toLowerCase().includes(q) && !(b.uploadTime || '').toLowerCase().includes(q) && !(b.batchId || '').toLowerCase().includes(q)) return false;
+    if (statuses.length && !statuses.some(status =>
+      (status === 'pending' && b.pending > 0) ||
+      (status === 'approved' && b.pending === 0 && b.approved > 0 && b.rejected === 0) ||
+      (status === 'rejected' && b.pending === 0 && b.rejected > 0 && b.approved === 0)
+    )) return false;
+    return true;
+  });
+
+  const statsEl = document.getElementById('batchFilterStats');
+  if (statsEl) {
+    statsEl.innerText = `Showing ${filtered.length} of ${batches.length} batches`;
+  }
+
+  const listEl = document.getElementById('batchesList');
+  if (!listEl) return;
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = '<p style="color:#999;text-align:center;padding:20px;">No upload batches match filter.</p>';
+    return;
+  }
+
+  listEl.innerHTML = filtered.map(b => `
+    <div class="batch-card">
+      <div class="batch-header">
+        <div class="batch-info">
+          <h4>${b.supervisor}</h4>
+          <small>
+            Uploaded: ${b.uploadTime} | ${b.total} changes |
+            <span class="badge badge-pending">Pending: ${b.pending}</span>
+            <span class="badge badge-approved">Approved: ${b.approved}</span>
+            <span class="badge badge-rejected">Rejected: ${b.rejected}</span>
+          </small>
+        </div>
+        <div>
+          <button class="btn btn-primary" onclick="viewBatch('${b.batchId}')">View Details</button>
+          ${b.pending > 0 ? `
+            <button class="btn btn-success" onclick="processBatch('${b.batchId}','Approve')">Approve All</button>
+            <button class="btn btn-danger" onclick="processBatch('${b.batchId}','Reject')">Reject All</button>
+          ` : ''}
+          <button class="btn btn-warning" onclick="deleteBatch('${b.batchId}')">Delete</button>
+        </div>
+      </div>
+      ${b.rejectionRemarksText ? `
+        <div class="batch-remarks">
+          <b>Rejection remarks:</b> ${escapeAttr_(b.rejectionRemarksText)}
+        </div>
+      ` : ''}
+    </div>
+  `).join('');
+}
+
+function clearBatchFilters() {
+  ['batchSupervisor', 'batchSearch', 'batchStatus'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      setFilterValues(el, []);
+      el.classList.remove('has-value');
+    }
+  });
+  renderBatchesList();
+}
+
+// One row per employee, followed by one column per roster date.
+function viewBatch(batchId) {
+  const batch = window._batches.find(b => b.batchId === batchId);
+  if (!batch) return;
+
+  // Get unique dates and sort chronologically (stored as yyyy-MM-dd).
+  const dates = [...new Set(
+    batch.changes
+      .map(c => (c.date || '').toString().trim())
+      .filter(Boolean)
+  )].sort((a, b) => a.localeCompare(b));
+
+  // Group all batch changes by employee and then by date.
+  const employeeMap = new Map();
+
+  batch.changes.forEach(change => {
+    const empCode = (change.empCode || '').toString().trim();
+    const empName = (change.empName || '').toString().trim();
+    const employeeKey = empCode || ('NAME:' + empName);
+
+    if (!employeeMap.has(employeeKey)) {
+      employeeMap.set(employeeKey, {
+        empCode: empCode,
+        empName: empName,
+        byDate: {}
+      });
+    }
+
+    const employee = employeeMap.get(employeeKey);
+    const dateKey = (change.date || '').toString().trim();
+
+    if (!employee.byDate[dateKey]) employee.byDate[dateKey] = [];
+    employee.byDate[dateKey].push(change);
+  });
+
+  const employees = [...employeeMap.values()].sort((a, b) =>
+    a.empName.localeCompare(b.empName) || a.empCode.localeCompare(b.empCode)
+  );
+
+  function formatBatchDateHeader(dateValue) {
+    const match = dateValue.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) return dateValue;
+
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+    ];
+
+    return match[3] + '-' + months[Number(match[2]) - 1];
+  }
+
+  // Show only the uploaded shift in each employee/date cell.
+  // Individual status badges and approve/reject buttons are intentionally hidden.
+  function renderBatchChange(change) {
+    return `
+      <div class="batch-shift-wrap">
+        ${shiftCellHtml(change.newShift)}
+      </div>
+    `;
+  }
+
+  const rowsHtml = employees.map(employee => {
+    const dateCells = dates.map(date => {
+      const employeeChanges = employee.byDate[date] || [];
+
+      if (employeeChanges.length === 0) {
+        return `
+          <td class="batch-date-cell">
+            <span class="batch-empty-cell">-</span>
+          </td>
+        `;
+      }
+
+      return `
+        <td class="batch-date-cell">
+          ${employeeChanges.map(renderBatchChange).join('<div class="batch-change-divider"></div>')}
+        </td>
+      `;
+    }).join('');
+
+    return `
+      <tr>
+        <td>${employee.empCode || '-'}</td>
+        <td>${employee.empName || '-'}</td>
+        ${dateCells}
+      </tr>
+    `;
+  }).join('');
+
+  document.getElementById('modalWrap').innerHTML = `
+    <style>
+      /* Defensive rule: Batch Details must display shifts only. */
+      #batchShiftOnlyModal .batch-shift-wrap .badge,
+      #batchShiftOnlyModal .batch-cell-actions {
+        display: none !important;
+      }
+    </style>
+    <div class="modal" id="batchShiftOnlyModal">
+      <div class="modal-box batch-modal-box" style="width:1200px;max-width:96vw;">
+        <h3>Batch Details - ${batch.supervisor}</h3>
+        <p style="font-size:12px;color:#666;">
+          ${batch.uploadTime} | ${batch.total} changes | ${employees.length} agents
+        </p>
+
+        ${batch.rejectionRemarksText ? `
+          <div class="batch-remarks" style="margin:10px 24px 0;">
+            <b>Rejection remarks:</b> ${escapeAttr_(batch.rejectionRemarksText)}
+          </div>
+        ` : ''}
+
+        <div class="table-wrap batch-pivot-wrap" style="margin-top:10px;">
+          <table class="batch-pivot-table">
+            <thead>
+              <tr>
+                <th>Emp Code</th>
+                <th>Name</th>
+                ${dates.map(date => `
+                  <th class="batch-date-header">${formatBatchDateHeader(date)}</th>
+                `).join('')}
+              </tr>
+            </thead>
+            <tbody>
+              ${rowsHtml || `
+                <tr>
+                  <td colspan="100" style="text-align:center;padding:20px;">No changes found</td>
+                </tr>
+              `}
+            </tbody>
+          </table>
+        </div>
+
+        <div class="modal-actions">
+          ${batch.pending > 0 ? `
+            <button class="btn btn-success" onclick="processBatch('${batchId}','Approve')">
+              Approve All Pending
+            </button>
+            <button class="btn btn-danger" onclick="processBatch('${batchId}','Reject')">
+              Reject All Pending
+            </button>
+          ` : ''}
+          <button class="btn btn-secondary" onclick="closeModal()">Close</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function processBatch(batchId, action) {
+  // Rejection always runs through the remarks dialog, where remarks are compulsory.
+  if (action === 'Reject') {
+    if (document.getElementById('batchShiftOnlyModal')) closeModal();
+    openRejectUploadModal(batchId);
+    return;
+  }
+
+  if (!confirm(`${action} all pending items in this batch?`)) return;
+
+  if (document.getElementById('batchShiftOnlyModal')) closeModal();
+  beginMutation();
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!res || !res.success) {
+        rejectMutation((res && res.message) || 'Action failed');
+        return;
+      }
+      toast(res.message);
+      completeMutation(res);
+    })
+    .withFailureHandler(err => failMutation(err, true))
+    .processUploadBatch(batchId, action, '');
+}
+
+function processRow(rowIndex, action, batchId) {
+  if (action === 'Reject') {
+    if (document.getElementById('batchShiftOnlyModal')) closeModal();
+    openRejectUploadModal(batchId, rowIndex);
+    return;
+  }
+
+  beginMutation();
+  google.script.run
+    .withSuccessHandler(res => {
+      if (res.success) {
+        toast('Done');
+        closeModal();
+        completeMutation(res);
+      } else {
+        rejectMutation(res.message);
+      }
+    })
+    .withFailureHandler(err => failMutation(err, false))
+    .processUploadRow(rowIndex, action, '');
+}
+
+function deleteBatch(batchId) {
+  if (!confirm('Delete this entire batch permanently?')) return;
+
+  beginMutation();
+  google.script.run
+    .withSuccessHandler(res => {
+      toast(res.message);
+      completeMutation(res);
+    })
+    .withFailureHandler(err => failMutation(err, true))
+    .deleteUploadBatch(batchId);
+}
+
+// ============ AUDIT LOG ============
+// The audit log is loaded one page at a time and filtered on the server, so the
+// page stays fast however large the log grows.
+const AUDIT_PAGE_SIZE = 300;
+let auditReloadTimer = null;
+
+function auditFilterValues() {
+  const valueOf = function (id) {
+    const el = document.getElementById(id);
+    if (!el) return '';
+    return el.multiple ? filterValues(el) : (el.value || '');
+  };
+  return {
+    search: valueOf('auditSearch'),
+    supervisor: valueOf('auditSupervisor'),
+    action: valueOf('auditAction'),
+    from: valueOf('auditFrom'),
+    to: valueOf('auditTo')
+  };
+}
+
+function auditFilterPayload(offset) {
+  const filters = auditFilterValues();
+  return {
+    limit: AUDIT_PAGE_SIZE,
+    offset: offset || 0,
+    search: filters.search,
+    supervisor: filters.supervisor,
+    action: filters.action,
+    from: filters.from,
+    to: filters.to
+  };
+}
+
+function loadAudit(options) {
+  const context = beginViewLoad('audit', 4, 'Loading audit log...', options);
+
+  google.script.run
+    .withSuccessHandler(res => {
+      if (!isCurrentViewLoad(context)) return;
+      rememberSyncState(res);
+      renderAudit(res, context.state);
+      finishViewLoad(context);
+    })
+    .withFailureHandler(err => failViewLoad(context, err))
+    .getAuditLog(auditFilterPayload(0));
+}
+
+// Typing in the search box waits a moment before asking the server again.
+function auditFilterChanged(immediate) {
+  if (activeView !== 'audit') return;
+  if (auditReloadTimer) clearTimeout(auditReloadTimer);
+  if (immediate) { auditReloadPage(); return; }
+  auditReloadTimer = setTimeout(auditReloadPage, 400);
+}
+
+function auditReloadPage() {
+  if (activeView !== 'audit') return;
+  if (auditReloadTimer) { clearTimeout(auditReloadTimer); auditReloadTimer = null; }
+
+  const body = document.getElementById('auditBody');
+  if (body) body.innerHTML = '<tr><td colspan="100" style="text-align:center;padding:18px;color:#999;">Loading...</td></tr>';
+
+  google.script.run
+    .withSuccessHandler(res => {
+      if (activeView !== 'audit') return;
+      rememberSyncState(res);
+      window._auditLogs = res.logs;
+      window._auditTotal = res.total;
+      window._auditHasMore = res.hasMore;
+      window._auditOffset = res.offset + res.logs.length;
+      renderAuditTable();
+      updateAuditFooter();
+    })
+    .withFailureHandler(err => toast((err && err.message) || 'Unable to load the audit log', 'error'))
+    .getAuditLog(auditFilterPayload(0));
+}
+
+function loadMoreAudit() {
+  const offset = window._auditOffset || 0;
+  const footer = document.getElementById('auditFooter');
+  if (footer) footer.innerHTML = '<span style="color:#999;">Loading more...</span>';
+
+  google.script.run
+    .withSuccessHandler(res => {
+      if (activeView !== 'audit') return;
+      rememberSyncState(res);
+      window._auditLogs = (window._auditLogs || []).concat(res.logs);
+      window._auditTotal = res.total;
+      window._auditHasMore = res.hasMore;
+      window._auditOffset = res.offset + res.logs.length;
+      renderAuditTable();
+      updateAuditFooter();
+    })
+    .withFailureHandler(err => {
+      toast((err && err.message) || 'Unable to load more', 'error');
+      updateAuditFooter();
+    })
+    .getAuditLog(auditFilterPayload(offset));
+}
+
+function updateAuditFooter() {
+  const footer = document.getElementById('auditFooter');
+  if (!footer) return;
+
+  const shown = (window._auditLogs || []).length;
+  const total = window._auditTotal || shown;
+  const more = !!window._auditHasMore;
+
+  footer.innerHTML =
+    '<span style="color:#64748b;font-size:12px;">Showing <b>' + shown + '</b> of <b>' + total + '</b> entries</span>' +
+    (more
+      ? '<button class="btn btn-secondary" style="margin-left:auto;" onclick="loadMoreAudit()">Load ' +
+        Math.min(AUDIT_PAGE_SIZE, Math.max(total - shown, 0)) + ' more</button>'
+      : '<span style="margin-left:auto;color:#64748b;font-size:12px;">All entries shown</span>');
+}
+
+function renderAudit(res, savedState) {
+  const logs = (res && res.logs) ? res.logs : [];
+  window._auditLogs = logs;
+  window._auditTotal = (res && typeof res.total === 'number') ? res.total : logs.length;
+  window._auditHasMore = !!(res && res.hasMore);
+  window._auditOffset = logs.length;
+  const supervisors = (res && res.supervisors) ? res.supervisors : [];
+
+  const html = `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
+        <h2 style="margin:0;">Audit Log <span style="color:#999;font-size:14px;">(${window._auditTotal})</span></h2>
+      </div>
+
+      <div class="filters">
+        <input type="text" id="auditSearch" placeholder="Search name / emp code" oninput="auditFilterChanged(false)" style="width:220px;"/>
+        <select id="auditSupervisor" onchange="auditFilterChanged(true)" data-multi-filter="true">
+          <option value="">All Supervisors</option>
+          ${supervisors.map(s => `<option value="${s}">${s}</option>`).join('')}
+        </select>
+        <select id="auditAction" onchange="auditFilterChanged(true)" data-multi-filter="true">
+          <option value="">All Actions</option>
+          <option value="Shift Changed">Shift Changed</option>
+          <option value="Manager Approved">Manager Approved</option>
+          <option value="Manager Rejected">Manager Rejected</option>
+          <option value="Request Rejected">Request Rejected</option>
+          <option value="Request Deleted">Request Deleted</option>
+        </select>
+        <label>From:</label><input type="date" id="auditFrom" onchange="auditFilterChanged(true)"/>
+        <label>To:</label><input type="date" id="auditTo" onchange="auditFilterChanged(true)"/>
+        <button class="btn btn-primary" onclick="downloadAudit()">Export CSV</button>
+        <button class="btn btn-secondary" onclick="clearAuditFilters()">Clear</button>
+      </div>
+
+      <div id="auditBulkBar" style="display:none;background:#fff3cd;padding:12px 15px;border-radius:6px;margin-bottom:12px;border-left:4px solid #ffc107;">
+        <span style="font-weight:600;"><span id="auditSelectedCount">0</span> selected</span>
+        <span style="float:right;">
+          <button class="btn btn-warning" onclick="bulkDeleteAudit()">Delete</button>
+          <button class="btn btn-secondary" onclick="clearAuditSelections()">Clear</button>
+        </span>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th style="width:40px;"><input type="checkbox" id="auditSelectAll" onchange="toggleAuditSelectAll()"/></th>
+            <th>Time</th><th>Action</th><th>By</th><th>Employee</th><th>Date</th>
+            <th>Old</th><th>New</th><th>Approved By</th><th>Reason</th><th>Action</th>
+          </tr></thead>
+          <tbody id="auditBody"></tbody>
+        </table>
+      </div>
+      <div id="auditFooter" style="display:flex;align-items:center;gap:12px;padding:10px 4px;"></div>
+    </div>
+  `;
+
+  document.getElementById('content').innerHTML = html;
+  restoreViewFields(savedState);
+  renderAuditTable();
+  updateAuditFooter();
+  restoreViewAfterRender(savedState);
+}
+
+// The server already applied the filters, so this only paints the rows.
+function renderAuditTable() {
+  const filtered = window._auditLogs || [];
+
+  const body = document.getElementById('auditBody');
+  if (!body) return;
+
+  body.innerHTML = filtered.map(l => {
+    let badge;
+    if (l.action === 'Shift Changed' || l.action === 'Manager Approved') {
+      badge = '<span class="badge badge-approved">' + l.action + '</span>';
+    } else if (l.action === 'Request Rejected' || l.action === 'Manager Rejected') {
+      badge = '<span class="badge badge-rejected">' + l.action + '</span>';
+    } else if (l.action === 'Request Deleted') {
+      badge = '<span class="badge badge-pending">' + l.action + '</span>';
+    } else {
+      badge = l.action;
+    }
+
+    return `
+      <tr>
+        <td><input type="checkbox" class="auditCheckbox" data-ts="${l.timestampRaw}" onchange="updateAuditSelectedCount()"/></td>
+        <td>${l.timestamp}</td>
+        <td>${badge}</td>
+        <td>${l.requestedBy}</td>
+        <td>${l.empName}<br><small style="color:#999;">${l.empCode}</small></td>
+        <td>${l.date}</td>
+        <td>${l.oldShift}</td>
+        <td>${l.newShift}</td>
+        <td>${l.approvedBy}</td>
+        <td style="max-width:200px;white-space:normal;">${l.reason || '-'}</td>
+        <td><button class="btn btn-warning" onclick="deleteAudit(${l.timestampRaw})">Delete</button></td>
+      </tr>
+    `;
+  }).join('') || '<tr><td colspan="100" style="text-align:center;padding:20px;color:#999;">No entries</td></tr>';
+
+  updateAuditSelectedCount();
+  const master = document.getElementById('auditSelectAll');
+  if (master) master.checked = false;
+}
+
+function toggleAuditSelectAll() {
+  const master = document.getElementById('auditSelectAll');
+  document.querySelectorAll('.auditCheckbox').forEach(c => c.checked = master.checked);
+  updateAuditSelectedCount();
+}
+
+function updateAuditSelectedCount() {
+  const count = document.querySelectorAll('.auditCheckbox:checked').length;
+  const el = document.getElementById('auditSelectedCount');
+  const bar = document.getElementById('auditBulkBar');
+  if (el) el.innerText = count;
+  if (bar) bar.style.display = count > 0 ? 'block' : 'none';
+
+  const master = document.getElementById('auditSelectAll');
+  const all = document.querySelectorAll('.auditCheckbox');
+  if (master && all.length > 0) {
+    master.checked = count === all.length;
+    master.indeterminate = count > 0 && count < all.length;
+  }
+}
+
+function clearAuditSelections() {
+  document.querySelectorAll('.auditCheckbox').forEach(c => c.checked = false);
+  const master = document.getElementById('auditSelectAll');
+  if (master) {
+    master.checked = false;
+    master.indeterminate = false;
+  }
+  updateAuditSelectedCount();
+}
+
+function deleteAudit(ts) {
+  if (!confirm('Delete this audit entry permanently?')) return;
+
+  beginMutation();
+  google.script.run
+    .withSuccessHandler(res => {
+      if (res.success) {
+        toast(res.message);
+        completeMutation(res);
+      } else {
+        rejectMutation(res.message);
+      }
+    })
+    .withFailureHandler(err => failMutation(err, false))
+    .deleteBulkAuditEntries([ts]);
+}
+
+function bulkDeleteAudit() {
+  const timestamps = Array.from(document.querySelectorAll('.auditCheckbox:checked'))
+    .map(c => Number(c.dataset.ts));
+
+  if (timestamps.length === 0) {
+    toast('No entries selected', 'error');
+    return;
+  }
+  if (!confirm(` DELETE ${timestamps.length} audit entry(ies)?`)) return;
+
+  beginMutation();
+  google.script.run
+    .withSuccessHandler(res => {
+      toast(res.message);
+      completeMutation(res);
+    })
+    .withFailureHandler(err => failMutation(err, true))
+    .deleteBulkAuditEntries(timestamps);
+}
+
+function clearAuditFilters() {
+  document.getElementById('auditSearch').value = '';
+  setFilterValues(document.getElementById('auditSupervisor'), []);
+  setFilterValues(document.getElementById('auditAction'), []);
+  document.getElementById('auditFrom').value = '';
+  document.getElementById('auditTo').value = '';
+  auditFilterChanged(true);
+}
+
+function downloadAudit() {
+  google.script.run
+    .withSuccessHandler(csv => {
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'AuditLog_' + new Date().toISOString().slice(0, 10) + '.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+      toast('Downloaded');
+    })
+    .withFailureHandler(err => toast(err.message, 'error'))
+    .exportAuditLog();
+}
+</script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a510fc0498fa693d',t:'MTc5MzA5NjU5Nw=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script>
