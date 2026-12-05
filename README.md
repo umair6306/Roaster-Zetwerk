@@ -5,13 +5,6 @@ Managers upload roster changes, Admins approve or reject them, and Agents raise 
 requests that flow through Manager and Admin approvals over email — all backed by a single
 Google Spreadsheet.
 
-> **Portfolio / demo copy.** This repository is a sanitised showcase of an internal tool.
-> Every email address is a placeholder on the reserved `example.com` domain, all people named in
-> the documentation are fictional, and no credentials, script IDs or spreadsheet IDs are
-> included. Replace the placeholder addresses in `Code.gs` (`VIEW_ONLY_EMAILS`,
-> `ADMIN_APPROVER_EMAILS`) and the `Users` sheet before running it against real data.
-
----
 
 ## Engineering highlights
 
@@ -84,47 +77,6 @@ Key settings at the top of `Code.gs`:
 | `REQUEST_PAGE_SIZE_*`, `AUDIT_PAGE_SIZE_*` | Server-side paging sizes. |
 | `UPLOAD_REJECTION_REMARKS_MAX` | Max length of rejection remarks (default 1000). |
 
-## Deploying
-
-1. Create a new Apps Script project bound to the roster spreadsheet (or standalone).
-2. Paste `Code.gs`, `Index.html`, `JavaScript.html`, `Style.html`.
-3. **Deploy → New deployment → Web app**; execute as *User accessing the web app*, access per policy.
-4. On updates: replace the changed files → **Save** → **Deploy → Manage deployments → Edit →
-   New version** (keeps the same URL).
-
-No trigger installation is required for normal use. `onEdit` publishes change events
-automatically; `handleRosterSpreadsheetChange` is optional for installable change triggers.
-
-### Optional: `clasp` workflow
-
-```bash
-npm install -g @google/clasp
-clasp login
-clasp clone <scriptId>       # or: clasp create --type webapp
-# edit locally, then
-clasp push
-```
-
-Keep `.clasp.json` and `.clasprc.json` out of version control (see `.gitignore`).
-
-## Conventions
-
-* Existing spreadsheet columns are preserved; new workflow metadata is **appended** to the right
-  of the existing range and header-guarded, so old sheets upgrade themselves.
-* Every mutating server function verifies the role with `verifyUser` / `verifyAllowedRoles_` and
-  returns `{ success, message }`; the client surfaces failures as toasts.
-* Mutations publish a change token via `withAppEvent_` so other open sessions refresh.
-
-## Running the tests
-
-```bash
-node tests/upload-rejection.test.js
-```
-
-The harness stubs `SpreadsheetApp`, `MailApp`, `Session`, `PropertiesService` and `Utilities`
-in memory, loads `Code.gs` into a sandbox, and asserts the rejection contract: blank remarks are
-refused, remarks land in `PendingUploads!K`, exactly one email goes to the uploader with the
-greeting and remarks, and the approve path still behaves as before.
 
 ## Support
 
